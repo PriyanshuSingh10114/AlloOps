@@ -656,6 +656,29 @@ function validateConfiguration(optSs) {
     errors.push('Invalid DEMO_RECIPIENT_EMAIL: ' + cfg.DEMO_RECIPIENT_EMAIL);
   }
 
+  // Validate Task Master rows if sheet exists
+  const tmSheet = ss.getSheetByName(ALLO_CONSTANTS.SHEETS.TASK_MASTER);
+  if (tmSheet && tmSheet.getLastRow() >= 2) {
+    const tmRows = readSheetRows_(tmSheet, TASK_MASTER_HEADERS.length);
+    for (let r = 0; r < tmRows.length; r++) {
+      const row = tmRows[r].values;
+      const tId = String(row[TASK_COL.TASK_ID - 1] || '').trim();
+      const active = String(row[TASK_COL.ACTIVE_STATUS - 1] || 'Active').trim();
+      if (!tId || active !== 'Active') continue;
+      const recDays = parseInt(row[TASK_COL.RECURRENCE_DAYS - 1], 10);
+      if (isNaN(recDays) || recDays < 1) {
+        errors.push('Invalid Recurrence Days (< 1) on Task ' + tId);
+      }
+      const empEmail = String(row[TASK_COL.EMPLOYEE_EMAIL - 1] || '').trim();
+      const mgrEmail = String(row[TASK_COL.MANAGER_EMAIL - 1] || '').trim();
+      const leadEmail = String(row[TASK_COL.LEADERSHIP_EMAIL - 1] || '').trim();
+      if (!empEmail) warnings.push('Missing Employee Email on Task ' + tId);
+      else if (!isValidEmail(empEmail)) errors.push('Invalid Employee Email on Task ' + tId + ': ' + empEmail);
+      if (mgrEmail && !isValidEmail(mgrEmail)) errors.push('Invalid Manager Email on Task ' + tId + ': ' + mgrEmail);
+      if (leadEmail && !isValidEmail(leadEmail)) errors.push('Invalid Leadership Email on Task ' + tId + ': ' + leadEmail);
+    }
+  }
+
   return {
     valid: errors.length === 0,
     errors: errors,
@@ -1811,7 +1834,8 @@ function calculateNextDueDate(task, referenceDate, optConfig) {
     return getNextWorkingDay(baseAtDueTime, cfg, dueTime, false);
   }
 
-  const days = Math.max(1, parseInt(task.recurrenceDays, 10) || 7);
+  const parsedDays = parseInt(task.recurrenceDays, 10);
+  const days = (!isNaN(parsedDays) && parsedDays >= 1) ? parsedDays : 7;
   const nextRaw = addCalendarDaysIst(baseAtDueTime, days);
 
   if (task.recurrencePolicy === ALLO_CONSTANTS.POLICIES.WORKING_DAY_SCHEDULE) {
@@ -1991,6 +2015,33 @@ function generateInitialCycles(optSs, optNow) {
 }
 
 /**
+ * Previews the deterministic Cycle ID and due date for the next recurring cycle without mutating sheets.
+ * @param {Object} task
+ * @param {Object} completedCycle
+ * @param {Date} completedAt
+ * @param {GoogleAppsScript.Spreadsheet.Spreadsheet=} optSs
+ * @return {{cycleId:string,nextDueDate:string}}
+ */
+function previewNextCycle_(task, completedCycle, completedAt, optSs) {
+  const ss = getSpreadsheet_(optSs);
+  const cfg = getConfigurationMap(ss);
+  const refDate = (task.recurrencePolicy === ALLO_CONSTANTS.POLICIES.FIXED_SCHEDULE)
+    ? parseIstDateTime(completedCycle.dueAt)
+    : completedAt;
+  const nextDue = calculateNextDueDate(task, refDate, cfg);
+  const nextParts = getIstParts(nextDue);
+  const wsSheet = ss.getSheetByName(ALLO_CONSTANTS.SHEETS.EMPLOYEE_WORKSPACE);
+  const index = getWorkspaceIndex_(wsSheet);
+  const existingForTask = index.byTaskId[task.taskId] || [];
+  let maxNum = completedCycle.cycleNumber || 1;
+  for (let i = 0; i < existingForTask.length; i++) {
+    if (existingForTask[i].cycleNumber > maxNum) maxNum = existingForTask[i].cycleNumber;
+  }
+  const nextCycleId = buildDeterministicCycleId_(task, maxNum + 1, nextDue);
+  return { cycleId: nextCycleId, nextDueDate: nextParts.dateStr };
+}
+
+/**
  * Generates the next recurring cycle after a cycle is completed.
  * Idempotent: returns existing next cycle if already present.
  * @param {Object} task
@@ -2108,6 +2159,14 @@ function validateCompletionProof(proofType, rawInput) {
   const str = rawInput === null || rawInput === undefined ? '' : String(rawInput).trim();
   if (!str) {
     return { valid: false, normalized: '', error: 'Proof cannot be blank.', meta: {} };
+  }
+  if (str.length > 500) {
+    return {
+      valid: false,
+      normalized: str.slice(0, 500),
+      error: 'Proof exceeds maximum allowed length (500 characters).',
+      meta: {}
+    };
   }
   if (isFormulaLike_(str)) {
     return {
@@ -2275,10 +2334,17 @@ function completeTaskCycle(cycleId, rawProof, optSs, optNow) {
       };
     }
 
-    // Prevent reopening or duplicating already completed cycles
+    // Prevent reopening, clearing, or duplicating already completed cycles
     if (cycle.status === ALLO_CONSTANTS.STATUS.COMPLETED) {
+      const histRowIdx = findRowByCol_(histSheet, HIST_COL.CYCLE_ID, cycle.cycleId);
+      if (histRowIdx !== -1) {
+        const originalProof = String(histSheet.getRange(histRowIdx, HIST_COL.PROOF).getValue() || '').trim();
+        if (originalProof && String(rawProof || '').trim() !== originalProof) {
+          writeLiteralCell_(wsSheet, cycle.rowIndex, WS_COL.PROOF_INPUT, originalProof);
+        }
+      }
       wsSheet.getRange(cycle.rowIndex, WS_COL.VALIDATION_MSG)
-        .setValue('Already completed on ' + cycle.completedAt + ' (duplicate edit ignored)');
+        .setValue('Already completed on ' + cycle.completedAt + ' (duplicate/clear edit reverted)');
       return {
         ok: false, duplicatePrevented: true, cycleId: cycle.cycleId,
         completionId: 'CMP-' + cycle.cycleId, nextCycleId: '', nextDueDate: cycle.nextDueDate,
@@ -2331,25 +2397,25 @@ function completeTaskCycle(cycleId, rawProof, optSs, optNow) {
     const onTimeLate = (dueDateObj && now.getTime() <= dueDateObj.getTime()) ? 'On-Time' : 'Late';
     const sanitizedProof = sanitizeTextForSheet(validation.normalized);
 
-    // Prepare next cycle
-    let nextInfo = { cycleId: '', nextDueDate: '', created: false };
+    // Compute next cycle metadata before mutating so closure & history stay atomic-safe
+    let nextPreview = { cycleId: '', nextDueDate: '' };
     if (task && task.activeStatus === 'Active') {
-      nextInfo = generateNextCycle(task, cycle, now, ss, now);
+      nextPreview = previewNextCycle_(task, cycle, now, ss);
     }
 
-    // Update Employee Workspace row
+    // 1. Update Employee Workspace row as Completed first
     writeLiteralCell_(wsSheet, cycle.rowIndex, WS_COL.PROOF_INPUT, sanitizedProof);
     wsSheet.getRange(cycle.rowIndex, WS_COL.STATUS).setValue(ALLO_CONSTANTS.STATUS.COMPLETED);
     wsSheet.getRange(cycle.rowIndex, WS_COL.COMPLETED_BY).setValue(actor.display);
     writeLiteralCell_(wsSheet, cycle.rowIndex, WS_COL.COMPLETED_AT, completedAtStr);
-    writeLiteralCell_(wsSheet, cycle.rowIndex, WS_COL.NEXT_DUE_DATE, nextInfo.nextDueDate);
+    writeLiteralCell_(wsSheet, cycle.rowIndex, WS_COL.NEXT_DUE_DATE, nextPreview.nextDueDate);
 
     const proofNote = validation.meta && validation.meta.attestationType
       ? 'Completed (' + onTimeLate + ') — Employee self-attestation logged'
       : 'Verified & Completed (' + onTimeLate + ')';
     wsSheet.getRange(cycle.rowIndex, WS_COL.VALIDATION_MSG).setValue(proofNote);
 
-    // Append single Completion History record
+    // 2. Append single Completion History record
     const completionId = 'CMP-' + cycle.cycleId;
     const histRow = [
       completionId,
@@ -2363,17 +2429,23 @@ function completeTaskCycle(cycleId, rawProof, optSs, optNow) {
       sanitizedProof,
       ALLO_CONSTANTS.STATUS.COMPLETED,
       onTimeLate,
-      nextInfo.cycleId || 'N/A (Task Inactive)',
-      nextInfo.nextDueDate || 'N/A'
+      nextPreview.cycleId || 'N/A (Task Inactive)',
+      nextPreview.nextDueDate || 'N/A'
     ];
     const nextHistRow = Math.max(2, histSheet.getLastRow() + 1);
     histSheet.getRange(nextHistRow, 1, 1, HISTORY_HEADERS.length).setValues([histRow]);
     writeLiteralCell_(histSheet, nextHistRow, HIST_COL.SCHEDULED_DUE_AT, cycle.dueAt);
     writeLiteralCell_(histSheet, nextHistRow, HIST_COL.COMPLETED_AT, completedAtStr);
     writeLiteralCell_(histSheet, nextHistRow, HIST_COL.PROOF, sanitizedProof);
-    writeLiteralCell_(histSheet, nextHistRow, HIST_COL.NEXT_DUE_DATE, nextInfo.nextDueDate || 'N/A');
+    writeLiteralCell_(histSheet, nextHistRow, HIST_COL.NEXT_DUE_DATE, nextPreview.nextDueDate || 'N/A');
 
-    // Resolve any open escalation & sync Manager Dashboard
+    // 3. Create next recurring cycle in Employee Workspace
+    let nextInfo = { cycleId: nextPreview.cycleId, nextDueDate: nextPreview.nextDueDate, created: false };
+    if (task && task.activeStatus === 'Active') {
+      nextInfo = generateNextCycle(task, cycle, now, ss, now);
+    }
+
+    // 4. Resolve any open escalation & sync Manager Dashboard
     resolveEscalationsForCycle_(cycle.cycleId, now, ss);
     refreshDashboard(ss);
 
@@ -4317,6 +4389,31 @@ function runAutomation(optSs, optNow) {
  * @return {Object}
  */
 function runAutomationInternal_(ss, now) {
+  const required = [
+    ALLO_CONSTANTS.SHEETS.TASK_MASTER,
+    ALLO_CONSTANTS.SHEETS.EMPLOYEE_WORKSPACE,
+    ALLO_CONSTANTS.SHEETS.MANAGER_DASHBOARD,
+    ALLO_CONSTANTS.SHEETS.COMPLETION_HISTORY,
+    ALLO_CONSTANTS.SHEETS.ESCALATION_LOG,
+    ALLO_CONSTANTS.SHEETS.CONFIGURATION
+  ];
+  for (let i = 0; i < required.length; i++) {
+    if (!ss || !ss.getSheetByName(required[i])) {
+      return {
+        ok: false,
+        executedAt: formatIstDateTimeSec(now),
+        error: 'Missing required sheet: ' + required[i] + '. Run setupAlloOps() first.',
+        cyclesCreated: 0,
+        cyclesActivated: 0,
+        newlyOverdue: 0,
+        totalOverdue: 0,
+        managerAlerts: { sentCount: 0, simulatedCount: 0, skippedDuplicate: 0, failedCount: 0 },
+        leadershipEscalations: { escalatedCount: 0, simulatedCount: 0, skippedDuplicate: 0, suppressedCount: 0, failedCount: 0 },
+        resolvedCount: 0
+      };
+    }
+  }
+
   const initialRes = generateInitialCycles(ss, now);
   const activatedCount = activateAvailableCycles_(ss, now);
   const overdueRes = detectOverdueTasks(ss, now);
@@ -4328,6 +4425,7 @@ function runAutomationInternal_(ss, now) {
   refreshDashboard(ss);
 
   return {
+    ok: true,
     executedAt: formatIstDateTimeSec(now),
     cyclesCreated: initialRes.createdCount,
     cyclesActivated: activatedCount,

@@ -94,7 +94,8 @@ function calculateNextDueDate(task, referenceDate, optConfig) {
     return getNextWorkingDay(baseAtDueTime, cfg, dueTime, false);
   }
 
-  const days = Math.max(1, parseInt(task.recurrenceDays, 10) || 7);
+  const parsedDays = parseInt(task.recurrenceDays, 10);
+  const days = (!isNaN(parsedDays) && parsedDays >= 1) ? parsedDays : 7;
   const nextRaw = addCalendarDaysIst(baseAtDueTime, days);
 
   if (task.recurrencePolicy === ALLO_CONSTANTS.POLICIES.WORKING_DAY_SCHEDULE) {
@@ -271,6 +272,33 @@ function generateInitialCycles(optSs, optNow) {
   }
 
   return { createdCount: createdCycleIds.length, createdCycleIds: createdCycleIds };
+}
+
+/**
+ * Previews the deterministic Cycle ID and due date for the next recurring cycle without mutating sheets.
+ * @param {Object} task
+ * @param {Object} completedCycle
+ * @param {Date} completedAt
+ * @param {GoogleAppsScript.Spreadsheet.Spreadsheet=} optSs
+ * @return {{cycleId:string,nextDueDate:string}}
+ */
+function previewNextCycle_(task, completedCycle, completedAt, optSs) {
+  const ss = getSpreadsheet_(optSs);
+  const cfg = getConfigurationMap(ss);
+  const refDate = (task.recurrencePolicy === ALLO_CONSTANTS.POLICIES.FIXED_SCHEDULE)
+    ? parseIstDateTime(completedCycle.dueAt)
+    : completedAt;
+  const nextDue = calculateNextDueDate(task, refDate, cfg);
+  const nextParts = getIstParts(nextDue);
+  const wsSheet = ss.getSheetByName(ALLO_CONSTANTS.SHEETS.EMPLOYEE_WORKSPACE);
+  const index = getWorkspaceIndex_(wsSheet);
+  const existingForTask = index.byTaskId[task.taskId] || [];
+  let maxNum = completedCycle.cycleNumber || 1;
+  for (let i = 0; i < existingForTask.length; i++) {
+    if (existingForTask[i].cycleNumber > maxNum) maxNum = existingForTask[i].cycleNumber;
+  }
+  const nextCycleId = buildDeterministicCycleId_(task, maxNum + 1, nextDue);
+  return { cycleId: nextCycleId, nextDueDate: nextParts.dateStr };
 }
 
 /**

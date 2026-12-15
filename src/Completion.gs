@@ -17,6 +17,14 @@ function validateCompletionProof(proofType, rawInput) {
   if (!str) {
     return { valid: false, normalized: '', error: 'Proof cannot be blank.', meta: {} };
   }
+  if (str.length > 500) {
+    return {
+      valid: false,
+      normalized: str.slice(0, 500),
+      error: 'Proof exceeds maximum allowed length (500 characters).',
+      meta: {}
+    };
+  }
   if (isFormulaLike_(str)) {
     return {
       valid: false,
@@ -183,10 +191,17 @@ function completeTaskCycle(cycleId, rawProof, optSs, optNow) {
       };
     }
 
-    // Prevent reopening or duplicating already completed cycles
+    // Prevent reopening, clearing, or duplicating already completed cycles
     if (cycle.status === ALLO_CONSTANTS.STATUS.COMPLETED) {
+      const histRowIdx = findRowByCol_(histSheet, HIST_COL.CYCLE_ID, cycle.cycleId);
+      if (histRowIdx !== -1) {
+        const originalProof = String(histSheet.getRange(histRowIdx, HIST_COL.PROOF).getValue() || '').trim();
+        if (originalProof && String(rawProof || '').trim() !== originalProof) {
+          writeLiteralCell_(wsSheet, cycle.rowIndex, WS_COL.PROOF_INPUT, originalProof);
+        }
+      }
       wsSheet.getRange(cycle.rowIndex, WS_COL.VALIDATION_MSG)
-        .setValue('Already completed on ' + cycle.completedAt + ' (duplicate edit ignored)');
+        .setValue('Already completed on ' + cycle.completedAt + ' (duplicate/clear edit reverted)');
       return {
         ok: false, duplicatePrevented: true, cycleId: cycle.cycleId,
         completionId: 'CMP-' + cycle.cycleId, nextCycleId: '', nextDueDate: cycle.nextDueDate,
@@ -239,25 +254,25 @@ function completeTaskCycle(cycleId, rawProof, optSs, optNow) {
     const onTimeLate = (dueDateObj && now.getTime() <= dueDateObj.getTime()) ? 'On-Time' : 'Late';
     const sanitizedProof = sanitizeTextForSheet(validation.normalized);
 
-    // Prepare next cycle
-    let nextInfo = { cycleId: '', nextDueDate: '', created: false };
+    // Compute next cycle metadata before mutating so closure & history stay atomic-safe
+    let nextPreview = { cycleId: '', nextDueDate: '' };
     if (task && task.activeStatus === 'Active') {
-      nextInfo = generateNextCycle(task, cycle, now, ss, now);
+      nextPreview = previewNextCycle_(task, cycle, now, ss);
     }
 
-    // Update Employee Workspace row
+    // 1. Update Employee Workspace row as Completed first
     writeLiteralCell_(wsSheet, cycle.rowIndex, WS_COL.PROOF_INPUT, sanitizedProof);
     wsSheet.getRange(cycle.rowIndex, WS_COL.STATUS).setValue(ALLO_CONSTANTS.STATUS.COMPLETED);
     wsSheet.getRange(cycle.rowIndex, WS_COL.COMPLETED_BY).setValue(actor.display);
     writeLiteralCell_(wsSheet, cycle.rowIndex, WS_COL.COMPLETED_AT, completedAtStr);
-    writeLiteralCell_(wsSheet, cycle.rowIndex, WS_COL.NEXT_DUE_DATE, nextInfo.nextDueDate);
+    writeLiteralCell_(wsSheet, cycle.rowIndex, WS_COL.NEXT_DUE_DATE, nextPreview.nextDueDate);
 
     const proofNote = validation.meta && validation.meta.attestationType
       ? 'Completed (' + onTimeLate + ') — Employee self-attestation logged'
       : 'Verified & Completed (' + onTimeLate + ')';
     wsSheet.getRange(cycle.rowIndex, WS_COL.VALIDATION_MSG).setValue(proofNote);
 
-    // Append single Completion History record
+    // 2. Append single Completion History record
     const completionId = 'CMP-' + cycle.cycleId;
     const histRow = [
       completionId,
@@ -271,17 +286,23 @@ function completeTaskCycle(cycleId, rawProof, optSs, optNow) {
       sanitizedProof,
       ALLO_CONSTANTS.STATUS.COMPLETED,
       onTimeLate,
-      nextInfo.cycleId || 'N/A (Task Inactive)',
-      nextInfo.nextDueDate || 'N/A'
+      nextPreview.cycleId || 'N/A (Task Inactive)',
+      nextPreview.nextDueDate || 'N/A'
     ];
     const nextHistRow = Math.max(2, histSheet.getLastRow() + 1);
     histSheet.getRange(nextHistRow, 1, 1, HISTORY_HEADERS.length).setValues([histRow]);
     writeLiteralCell_(histSheet, nextHistRow, HIST_COL.SCHEDULED_DUE_AT, cycle.dueAt);
     writeLiteralCell_(histSheet, nextHistRow, HIST_COL.COMPLETED_AT, completedAtStr);
     writeLiteralCell_(histSheet, nextHistRow, HIST_COL.PROOF, sanitizedProof);
-    writeLiteralCell_(histSheet, nextHistRow, HIST_COL.NEXT_DUE_DATE, nextInfo.nextDueDate || 'N/A');
+    writeLiteralCell_(histSheet, nextHistRow, HIST_COL.NEXT_DUE_DATE, nextPreview.nextDueDate || 'N/A');
 
-    // Resolve any open escalation & sync Manager Dashboard
+    // 3. Create next recurring cycle in Employee Workspace
+    let nextInfo = { cycleId: nextPreview.cycleId, nextDueDate: nextPreview.nextDueDate, created: false };
+    if (task && task.activeStatus === 'Active') {
+      nextInfo = generateNextCycle(task, cycle, now, ss, now);
+    }
+
+    // 4. Resolve any open escalation & sync Manager Dashboard
     resolveEscalationsForCycle_(cycle.cycleId, now, ss);
     refreshDashboard(ss);
 

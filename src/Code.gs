@@ -52,6 +52,31 @@ function runAutomation(optSs, optNow) {
  * @return {Object}
  */
 function runAutomationInternal_(ss, now) {
+  const required = [
+    ALLO_CONSTANTS.SHEETS.TASK_MASTER,
+    ALLO_CONSTANTS.SHEETS.EMPLOYEE_WORKSPACE,
+    ALLO_CONSTANTS.SHEETS.MANAGER_DASHBOARD,
+    ALLO_CONSTANTS.SHEETS.COMPLETION_HISTORY,
+    ALLO_CONSTANTS.SHEETS.ESCALATION_LOG,
+    ALLO_CONSTANTS.SHEETS.CONFIGURATION
+  ];
+  for (let i = 0; i < required.length; i++) {
+    if (!ss || !ss.getSheetByName(required[i])) {
+      return {
+        ok: false,
+        executedAt: formatIstDateTimeSec(now),
+        error: 'Missing required sheet: ' + required[i] + '. Run setupAlloOps() first.',
+        cyclesCreated: 0,
+        cyclesActivated: 0,
+        newlyOverdue: 0,
+        totalOverdue: 0,
+        managerAlerts: { sentCount: 0, simulatedCount: 0, skippedDuplicate: 0, failedCount: 0 },
+        leadershipEscalations: { escalatedCount: 0, simulatedCount: 0, skippedDuplicate: 0, suppressedCount: 0, failedCount: 0 },
+        resolvedCount: 0
+      };
+    }
+  }
+
   const initialRes = generateInitialCycles(ss, now);
   const activatedCount = activateAvailableCycles_(ss, now);
   const overdueRes = detectOverdueTasks(ss, now);
@@ -63,6 +88,7 @@ function runAutomationInternal_(ss, now) {
   refreshDashboard(ss);
 
   return {
+    ok: true,
     executedAt: formatIstDateTimeSec(now),
     cyclesCreated: initialRes.createdCount,
     cyclesActivated: activatedCount,

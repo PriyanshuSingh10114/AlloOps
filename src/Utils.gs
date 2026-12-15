@@ -642,6 +642,29 @@ function validateConfiguration(optSs) {
     errors.push('Invalid DEMO_RECIPIENT_EMAIL: ' + cfg.DEMO_RECIPIENT_EMAIL);
   }
 
+  // Validate Task Master rows if sheet exists
+  const tmSheet = ss.getSheetByName(ALLO_CONSTANTS.SHEETS.TASK_MASTER);
+  if (tmSheet && tmSheet.getLastRow() >= 2) {
+    const tmRows = readSheetRows_(tmSheet, TASK_MASTER_HEADERS.length);
+    for (let r = 0; r < tmRows.length; r++) {
+      const row = tmRows[r].values;
+      const tId = String(row[TASK_COL.TASK_ID - 1] || '').trim();
+      const active = String(row[TASK_COL.ACTIVE_STATUS - 1] || 'Active').trim();
+      if (!tId || active !== 'Active') continue;
+      const recDays = parseInt(row[TASK_COL.RECURRENCE_DAYS - 1], 10);
+      if (isNaN(recDays) || recDays < 1) {
+        errors.push('Invalid Recurrence Days (< 1) on Task ' + tId);
+      }
+      const empEmail = String(row[TASK_COL.EMPLOYEE_EMAIL - 1] || '').trim();
+      const mgrEmail = String(row[TASK_COL.MANAGER_EMAIL - 1] || '').trim();
+      const leadEmail = String(row[TASK_COL.LEADERSHIP_EMAIL - 1] || '').trim();
+      if (!empEmail) warnings.push('Missing Employee Email on Task ' + tId);
+      else if (!isValidEmail(empEmail)) errors.push('Invalid Employee Email on Task ' + tId + ': ' + empEmail);
+      if (mgrEmail && !isValidEmail(mgrEmail)) errors.push('Invalid Manager Email on Task ' + tId + ': ' + mgrEmail);
+      if (leadEmail && !isValidEmail(leadEmail)) errors.push('Invalid Leadership Email on Task ' + tId + ': ' + leadEmail);
+    }
+  }
+
   return {
     valid: errors.length === 0,
     errors: errors,
