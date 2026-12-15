@@ -1,0 +1,20 @@
+{
+  "name": "allo-ops",
+  "version": "1.0.0",
+  "description": "AlloOps — Intelligent Recurring Task & Escalation System for Google Sheets & Apps Script",
+  "main": "dist/AlloOps.gs",
+  "scripts": {
+    "build": "node scripts/build.js",
+    "test": "node --test tests/*.test.js",
+    "verify": "npm run build && npm test"
+  },
+  "keywords": [
+    "google-apps-script",
+    "google-sheets",
+    "operations-automation",
+    "escalation",
+    "allo-innoware"
+  ],
+  "author": "Priyanshu Singh (VIT Bhopal University)",
+  "license": "MIT"
+}
