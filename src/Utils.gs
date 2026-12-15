@@ -5,7 +5,7 @@
  * Author: Priyanshu Singh (VIT Bhopal University)
  */
 
-const ALLO_CONSTANTS = {
+var ALLO_CONSTANTS = {
   APP_NAME: 'AlloOps',
   APP_VERSION: '1.0.0',
   TIMEZONE: 'Asia/Kolkata',
@@ -190,7 +190,7 @@ const TEST_COL = {
 /**
  * Injectable deterministic clock for testing SLA timings without waiting.
  */
-const AlloClock = {
+var AlloClock = {
   _fixedMs: null,
   /**
    * Returns current Date (or injected synthetic Date when set).
@@ -225,7 +225,7 @@ const AlloClock = {
 /**
  * Runtime overrides used exclusively by isolated unit/integration tests.
  */
-const AlloRuntime = {
+var AlloRuntime = {
   spreadsheetOverride: null,
   mailerOverride: null,
   actorOverride: null,

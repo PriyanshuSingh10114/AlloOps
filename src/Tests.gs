@@ -664,7 +664,7 @@ function getAllTestCases_() {
       id: 'T11',
       name: 'Daily Backlog With Multiple Unresolved Cycles',
       scenario: 'Leave Day 1 daily task incomplete and run automation on Day 2 at 09:30 IST.',
-      expected: 'Day 1 remains Overdue & visible while Day 2 cycle becomes Pending independently.',
+      expected: 'Day 1 remains unresolved (Escalated) & visible while Day 2 cycle becomes Pending independently.',
       run: function (ss) {
         insertTestTask_(ss, {
           taskId: 'TSK-BL',
@@ -680,12 +680,12 @@ function getAllTestCases_() {
         runAutomationInternal_(ss, AlloClock.now());
 
         const ws = getWorkspaceIndex_(ss.getSheetByName(ALLO_CONSTANTS.SHEETS.EMPLOYEE_WORKSPACE));
-        assertEqual_(ws.byCycleId['TSK-BL-20261214'].status, 'Overdue', 'Day 1 stays Overdue');
+        assertEqual_(ws.byCycleId['TSK-BL-20261214'].status, 'Escalated', 'Day 1 stays unresolved (Escalated)');
         assertEqual_(ws.byCycleId['TSK-BL-20261215'].status, 'Pending', 'Day 2 activates as Pending');
 
         return {
-          actual: 'Day 1 Overdue preserved; Day 2 Pending activated simultaneously',
-          evidence: 'TSK-BL-20261214=Overdue, TSK-BL-20261215=Pending'
+          actual: 'Day 1 unresolved (Escalated) preserved; Day 2 Pending activated simultaneously',
+          evidence: 'TSK-BL-20261214=Escalated, TSK-BL-20261215=Pending'
         };
       }
     },
