@@ -1,0 +1,223 @@
+/**
+ * @fileoverview Main entry points, custom Google Sheets menu, installable trigger management,
+ * and core automation orchestrator.
+ * Project: AlloOps — Intelligent Recurring Task & Escalation System
+ * Author: Priyanshu Singh (VIT Bhopal University)
+ */
+
+/**
+ * Adds the AlloOps operational menu whenever the spreadsheet is opened.
+ */
+function onOpen() {
+  try {
+    const ui = SpreadsheetApp.getUi();
+    ui.createMenu('AlloOps')
+      .addItem('Initialize / Repair System', 'menuSetupAlloOps')
+      .addItem('Load Demo Data', 'menuSeedDemoData')
+      .addSeparator()
+      .addItem('Run Automation Now', 'menuRunAutomation')
+      .addItem('Run All Eight Assignment Tests', 'menuRunAllTests')
+      .addItem('Refresh Dashboard', 'menuRefreshDashboard')
+      .addSeparator()
+      .addItem('Install Automation Triggers', 'menuInstallTriggers')
+      .addItem('View Automation Health', 'menuViewHealth')
+      .addItem('Send Authorized Test Email', 'menuSendSmokeTest')
+      .addSeparator()
+      .addItem('Reset Demo Data', 'menuResetDemoData')
+      .addToUi();
+  } catch (e) {
+    // Non-UI execution context
+  }
+}
+
+/**
+ * Main time-driven and manual automation orchestrator protected by LockService.
+ * Safe across repeated executions.
+ * @param {GoogleAppsScript.Spreadsheet.Spreadsheet=} optSs
+ * @param {Date=} optNow
+ * @return {Object} Summary of automation cycle actions
+ */
+function runAutomation(optSs, optNow) {
+  return withScriptLock(function () {
+    const ss = getSpreadsheet_(optSs);
+    const now = optNow || AlloClock.now();
+    return runAutomationInternal_(ss, now);
+  });
+}
+
+/**
+ * Internal lock-free automation pipeline invoked inside withScriptLock.
+ * @param {GoogleAppsScript.Spreadsheet.Spreadsheet} ss
+ * @param {Date} now
+ * @return {Object}
+ */
+function runAutomationInternal_(ss, now) {
+  const initialRes = generateInitialCycles(ss, now);
+  const activatedCount = activateAvailableCycles_(ss, now);
+  const overdueRes = detectOverdueTasks(ss, now);
+  const alertRes = sendManagerAlerts(ss, now);
+  const escRes = processLeadershipEscalations(ss, now);
+  const resolvedCount = resolveEscalations(ss, now);
+
+  setConfigurationValue('LAST_SUCCESSFUL_RUN', formatIstDateTimeSec(now) + ' IST', ss);
+  refreshDashboard(ss);
+
+  return {
+    executedAt: formatIstDateTimeSec(now),
+    cyclesCreated: initialRes.createdCount,
+    cyclesActivated: activatedCount,
+    newlyOverdue: overdueRes.newlyOverdueCount,
+    totalOverdue: overdueRes.overdueCycles.length,
+    managerAlerts: alertRes,
+    leadershipEscalations: escRes,
+    resolvedCount: resolvedCount
+  };
+}
+
+/**
+ * Installs AlloOps automation triggers idempotently (no duplicate triggers ever installed).
+ * @param {GoogleAppsScript.Spreadsheet.Spreadsheet=} optSs
+ * @return {{installed:Array<string>,alreadyPresent:Array<string>,totalManaged:number}}
+ */
+function installAutomationTriggers(optSs) {
+  const ss = getSpreadsheet_(optSs);
+  const cfg = getConfigurationMap(ss);
+  const rawMin = parseInt(cfg.AUTOMATION_INTERVAL_MINUTES, 10) || 5;
+  const allowedIntervals = [1, 5, 10, 15, 30];
+  const intervalMin = allowedIntervals.indexOf(rawMin) !== -1 ? rawMin : 5;
+
+  const existing = ScriptApp.getProjectTriggers();
+  const seenHandlers = {};
+  const alreadyPresent = [];
+  const installed = [];
+
+  for (let i = 0; i < existing.length; i++) {
+    const fn = existing[i].getHandlerFunction();
+    if (fn === 'runAutomation' || fn === 'handleWorkspaceAndManagerEdit') {
+      if (seenHandlers[fn]) {
+        // Remove any accidental duplicate
+        ScriptApp.deleteTrigger(existing[i]);
+      } else {
+        seenHandlers[fn] = true;
+        alreadyPresent.push(fn);
+      }
+    }
+  }
+
+  if (!seenHandlers['runAutomation']) {
+    ScriptApp.newTrigger('runAutomation')
+      .timeBased()
+      .everyMinutes(intervalMin)
+      .create();
+    installed.push('runAutomation');
+  }
+
+  if (!seenHandlers['handleWorkspaceAndManagerEdit']) {
+    ScriptApp.newTrigger('handleWorkspaceAndManagerEdit')
+      .forSpreadsheet(ss)
+      .onEdit()
+      .create();
+    installed.push('handleWorkspaceAndManagerEdit');
+  }
+
+  return {
+    installed: installed,
+    alreadyPresent: alreadyPresent,
+    totalManaged: installed.length + alreadyPresent.length
+  };
+}
+
+/**
+ * Removes all AlloOps-managed triggers cleanly.
+ * @return {number} Count of removed triggers
+ */
+function removeAutomationTriggers() {
+  const existing = ScriptApp.getProjectTriggers();
+  let removed = 0;
+  for (let i = 0; i < existing.length; i++) {
+    const fn = existing[i].getHandlerFunction();
+    if (fn === 'runAutomation' || fn === 'handleWorkspaceAndManagerEdit') {
+      ScriptApp.deleteTrigger(existing[i]);
+      removed++;
+    }
+  }
+  return removed;
+}
+
+// ============================================================================
+// UI MENU WRAPPERS
+// ============================================================================
+
+function menuSetupAlloOps() {
+  const res = setupAlloOps();
+  showUiToast_('AlloOps Initialized. Created: ' + res.sheetsCreated.length + ', Verified: ' + res.sheetsVerified.length);
+}
+
+function menuSeedDemoData() {
+  const res = seedDemoData();
+  showUiToast_('Demo Data Loaded. Tasks seeded: ' + res.tasksSeeded + ', Cycles created: ' + res.cyclesCreated);
+}
+
+function menuRunAutomation() {
+  const res = runAutomation();
+  showUiToast_('Automation completed at ' + res.executedAt + ' IST. Overdue: ' + res.totalOverdue);
+}
+
+function menuRunAllTests() {
+  const res = runAllTests();
+  showUiToast_('Tests Complete: ' + res.passed + '/' + res.total + ' PASSED. See "Test Lab" sheet.');
+}
+
+function menuRefreshDashboard() {
+  refreshDashboard();
+  showUiToast_('Control Center Dashboard refreshed.');
+}
+
+function menuInstallTriggers() {
+  const res = installAutomationTriggers();
+  showUiToast_('Triggers active (' + res.totalManaged + '). Newly installed: ' + (res.installed.join(', ') || 'None'));
+}
+
+function menuViewHealth() {
+  const h = getAutomationHealth();
+  const msg = [
+    'Health: ' + (h.healthy ? 'HEALTHY' : 'ATTENTION REQUIRED'),
+    'Operating Mode: ' + h.operatingMode + ' (Live Emails: ' + h.liveEmailsEnabled + ')',
+    'Last Successful Run: ' + h.lastRun,
+    'Installed Triggers (' + h.triggerCount + '): ' + (h.installedTriggers.join(', ') || 'None'),
+    'Remaining MailApp Quota: ' + h.remainingEmailQuota,
+    h.errors.length ? ('Errors: ' + h.errors.join('; ')) : 'Errors: None',
+    h.warnings.length ? ('Warnings: ' + h.warnings.join('; ')) : 'Warnings: None'
+  ].join('\n');
+  try {
+    SpreadsheetApp.getUi().alert('AlloOps Automation Health', msg, SpreadsheetApp.getUi().ButtonSet.OK);
+  } catch (e) {
+    Logger.log(msg);
+  }
+}
+
+function menuSendSmokeTest() {
+  const res = runLiveEmailSmokeTest();
+  try {
+    SpreadsheetApp.getUi().alert('AlloOps Smoke Test', res.message, SpreadsheetApp.getUi().ButtonSet.OK);
+  } catch (e) {
+    Logger.log(res.message);
+  }
+}
+
+function menuResetDemoData() {
+  const ok = resetDemoData();
+  if (ok) showUiToast_('Demo data reset and reloaded.');
+}
+
+/**
+ * Displays a non-blocking toast message when UI is available.
+ * @param {string} message
+ */
+function showUiToast_(message) {
+  try {
+    SpreadsheetApp.getActiveSpreadsheet().toast(message, ALLO_CONSTANTS.APP_NAME, 5);
+  } catch (e) {
+    // Ignore in headless contexts
+  }
+}
