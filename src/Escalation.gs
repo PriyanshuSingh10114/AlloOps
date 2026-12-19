@@ -873,3 +873,133 @@ function runLiveEmailSmokeTest(optSs) {
     };
   });
 }
+
+/**
+ * Retries notifications in Escalation Log whose Delivery Status is FAILED.
+ * Updates the existing log row in place (preserving its deterministic Idempotency Key)
+ * so no duplicate audit rows are created. Ambiguous RESERVED/UNKNOWN rows are skipped
+ * and require explicit reconciliation via reconcileAmbiguousNotification().
+ * @param {GoogleAppsScript.Spreadsheet.Spreadsheet=} optSs
+ * @param {Date=} optNow
+ * @return {{retriedCount:number,sentCount:number,stillFailedCount:number,skippedDemoCount:number}}
+ */
+function retryFailedNotifications(optSs, optNow) {
+  return withScriptLock(function () {
+    const ss = getSpreadsheet_(optSs);
+    const now = optNow || AlloClock.now();
+    const cfg = getConfigurationMap(ss);
+    const escSheet = ss.getSheetByName(ALLO_CONSTANTS.SHEETS.ESCALATION_LOG);
+    const escIndex = getEscalationLogIndex_(escSheet);
+    const wsIndex = getWorkspaceIndex_(ss.getSheetByName(ALLO_CONSTANTS.SHEETS.EMPLOYEE_WORKSPACE));
+    const mgrIndex = getManagerDashboardIndex_(ss.getSheetByName(ALLO_CONSTANTS.SHEETS.MANAGER_DASHBOARD));
+
+    const isLiveAuthorized = cfg.OPERATING_MODE === ALLO_CONSTANTS.MODES.LIVE &&
+      String(cfg.ENABLE_LIVE_EMAILS).toUpperCase() === 'TRUE';
+    const sheetUrl = getSpreadsheetUrl_(ss);
+
+    let retriedCount = 0;
+    let sentCount = 0;
+    let stillFailedCount = 0;
+    let skippedDemoCount = 0;
+
+    for (let i = 0; i < escIndex.rows.length; i++) {
+      const entry = escIndex.rows[i];
+      if (entry.deliveryStatus !== ALLO_CONSTANTS.DELIVERY_STATUS.FAILED) continue;
+
+      if (!isLiveAuthorized) {
+        skippedDemoCount++;
+        continue;
+      }
+
+      retriedCount++;
+      const tsStr = formatIstDateTimeSec(now);
+      if (!isValidEmail(entry.recipient)) {
+        stillFailedCount++;
+        escSheet.getRange(entry.rowIndex, ESC_COL.ERROR_DETAILS)
+          .setValue('Retry failed (' + tsStr + '): Invalid recipient email ' + entry.recipient);
+        continue;
+      }
+
+      const mailer = AlloRuntime.mailerOverride || MailApp;
+      try {
+        if (mailer.getRemainingDailyQuota && mailer.getRemainingDailyQuota() <= 0) {
+          stillFailedCount++;
+          escSheet.getRange(entry.rowIndex, ESC_COL.ERROR_DETAILS)
+            .setValue('Retry failed (' + tsStr + '): MailApp daily quota exhausted.');
+          continue;
+        }
+
+        const cycle = wsIndex.byCycleId[entry.cycleId] || {
+          cycleId: entry.cycleId,
+          employee: entry.employee,
+          taskName: entry.taskId,
+          dueAt: 'See Sheet'
+        };
+        const dueAt = parseIstDateTime(cycle.dueAt);
+        const overdueDur = dueAt ? formatOverdueDuration(now.getTime() - dueAt.getTime()) : 'Overdue';
+        const htmlBody = entry.eventType === ALLO_CONSTANTS.EVENT_TYPES.LEADERSHIP_ESCALATION
+          ? buildLeadershipEscalationHtml_(cycle, mgrIndex.byCycleId[entry.cycleId], overdueDur, entry.errorDetails || 'Retry of prior escalation failure.', sheetUrl, cfg)
+          : buildManagerAlertHtml_(cycle, overdueDur, sheetUrl, cfg);
+
+        mailer.sendEmail({
+          to: entry.recipient,
+          subject: entry.subject,
+          htmlBody: htmlBody
+        });
+
+        escSheet.getRange(entry.rowIndex, ESC_COL.DELIVERY_STATUS).setValue(ALLO_CONSTANTS.DELIVERY_STATUS.SENT);
+        writeLiteralCell_(escSheet, entry.rowIndex, ESC_COL.EVENT_TIMESTAMP, tsStr);
+        escSheet.getRange(entry.rowIndex, ESC_COL.ERROR_DETAILS)
+          .setValue('Retry succeeded at ' + tsStr + ' IST.');
+        sentCount++;
+      } catch (err) {
+        stillFailedCount++;
+        const msg = err && err.message ? err.message : String(err);
+        escSheet.getRange(entry.rowIndex, ESC_COL.ERROR_DETAILS)
+          .setValue('Retry failed (' + tsStr + '): ' + msg);
+      }
+    }
+
+    return {
+      retriedCount: retriedCount,
+      sentCount: sentCount,
+      stillFailedCount: stillFailedCount,
+      skippedDemoCount: skippedDemoCount
+    };
+  });
+}
+
+/**
+ * Reconciles an ambiguous RESERVED or UNKNOWN notification row after operator verification.
+ * @param {string} eventId
+ * @param {string} resolvedStatus Must be SENT, FAILED, or SIMULATED
+ * @param {string=} note
+ * @param {GoogleAppsScript.Spreadsheet.Spreadsheet=} optSs
+ * @return {{ok:boolean,eventId:string,status:string}}
+ */
+function reconcileAmbiguousNotification(eventId, resolvedStatus, note, optSs) {
+  return withScriptLock(function () {
+    const ss = getSpreadsheet_(optSs);
+    const escSheet = ss.getSheetByName(ALLO_CONSTANTS.SHEETS.ESCALATION_LOG);
+    const escIndex = getEscalationLogIndex_(escSheet);
+    const allowed = [
+      ALLO_CONSTANTS.DELIVERY_STATUS.SENT,
+      ALLO_CONSTANTS.DELIVERY_STATUS.FAILED,
+      ALLO_CONSTANTS.DELIVERY_STATUS.SIMULATED
+    ];
+    if (allowed.indexOf(resolvedStatus) === -1) {
+      return { ok: false, eventId: eventId, status: 'INVALID_STATUS' };
+    }
+
+    for (let i = 0; i < escIndex.rows.length; i++) {
+      const row = escIndex.rows[i];
+      if (row.eventId === String(eventId || '').trim()) {
+        escSheet.getRange(row.rowIndex, ESC_COL.DELIVERY_STATUS).setValue(resolvedStatus);
+        escSheet.getRange(row.rowIndex, ESC_COL.ERROR_DETAILS)
+          .setValue('Reconciled to ' + resolvedStatus + (note ? ': ' + sanitizeTextForSheet(note) : ''));
+        return { ok: true, eventId: row.eventId, status: resolvedStatus };
+      }
+    }
+    return { ok: false, eventId: eventId, status: 'NOT_FOUND' };
+  });
+}

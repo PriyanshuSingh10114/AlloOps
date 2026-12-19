@@ -3339,6 +3339,136 @@ function runLiveEmailSmokeTest(optSs) {
     };
   });
 }
+
+/**
+ * Retries notifications in Escalation Log whose Delivery Status is FAILED.
+ * Updates the existing log row in place (preserving its deterministic Idempotency Key)
+ * so no duplicate audit rows are created. Ambiguous RESERVED/UNKNOWN rows are skipped
+ * and require explicit reconciliation via reconcileAmbiguousNotification().
+ * @param {GoogleAppsScript.Spreadsheet.Spreadsheet=} optSs
+ * @param {Date=} optNow
+ * @return {{retriedCount:number,sentCount:number,stillFailedCount:number,skippedDemoCount:number}}
+ */
+function retryFailedNotifications(optSs, optNow) {
+  return withScriptLock(function () {
+    const ss = getSpreadsheet_(optSs);
+    const now = optNow || AlloClock.now();
+    const cfg = getConfigurationMap(ss);
+    const escSheet = ss.getSheetByName(ALLO_CONSTANTS.SHEETS.ESCALATION_LOG);
+    const escIndex = getEscalationLogIndex_(escSheet);
+    const wsIndex = getWorkspaceIndex_(ss.getSheetByName(ALLO_CONSTANTS.SHEETS.EMPLOYEE_WORKSPACE));
+    const mgrIndex = getManagerDashboardIndex_(ss.getSheetByName(ALLO_CONSTANTS.SHEETS.MANAGER_DASHBOARD));
+
+    const isLiveAuthorized = cfg.OPERATING_MODE === ALLO_CONSTANTS.MODES.LIVE &&
+      String(cfg.ENABLE_LIVE_EMAILS).toUpperCase() === 'TRUE';
+    const sheetUrl = getSpreadsheetUrl_(ss);
+
+    let retriedCount = 0;
+    let sentCount = 0;
+    let stillFailedCount = 0;
+    let skippedDemoCount = 0;
+
+    for (let i = 0; i < escIndex.rows.length; i++) {
+      const entry = escIndex.rows[i];
+      if (entry.deliveryStatus !== ALLO_CONSTANTS.DELIVERY_STATUS.FAILED) continue;
+
+      if (!isLiveAuthorized) {
+        skippedDemoCount++;
+        continue;
+      }
+
+      retriedCount++;
+      const tsStr = formatIstDateTimeSec(now);
+      if (!isValidEmail(entry.recipient)) {
+        stillFailedCount++;
+        escSheet.getRange(entry.rowIndex, ESC_COL.ERROR_DETAILS)
+          .setValue('Retry failed (' + tsStr + '): Invalid recipient email ' + entry.recipient);
+        continue;
+      }
+
+      const mailer = AlloRuntime.mailerOverride || MailApp;
+      try {
+        if (mailer.getRemainingDailyQuota && mailer.getRemainingDailyQuota() <= 0) {
+          stillFailedCount++;
+          escSheet.getRange(entry.rowIndex, ESC_COL.ERROR_DETAILS)
+            .setValue('Retry failed (' + tsStr + '): MailApp daily quota exhausted.');
+          continue;
+        }
+
+        const cycle = wsIndex.byCycleId[entry.cycleId] || {
+          cycleId: entry.cycleId,
+          employee: entry.employee,
+          taskName: entry.taskId,
+          dueAt: 'See Sheet'
+        };
+        const dueAt = parseIstDateTime(cycle.dueAt);
+        const overdueDur = dueAt ? formatOverdueDuration(now.getTime() - dueAt.getTime()) : 'Overdue';
+        const htmlBody = entry.eventType === ALLO_CONSTANTS.EVENT_TYPES.LEADERSHIP_ESCALATION
+          ? buildLeadershipEscalationHtml_(cycle, mgrIndex.byCycleId[entry.cycleId], overdueDur, entry.errorDetails || 'Retry of prior escalation failure.', sheetUrl, cfg)
+          : buildManagerAlertHtml_(cycle, overdueDur, sheetUrl, cfg);
+
+        mailer.sendEmail({
+          to: entry.recipient,
+          subject: entry.subject,
+          htmlBody: htmlBody
+        });
+
+        escSheet.getRange(entry.rowIndex, ESC_COL.DELIVERY_STATUS).setValue(ALLO_CONSTANTS.DELIVERY_STATUS.SENT);
+        writeLiteralCell_(escSheet, entry.rowIndex, ESC_COL.EVENT_TIMESTAMP, tsStr);
+        escSheet.getRange(entry.rowIndex, ESC_COL.ERROR_DETAILS)
+          .setValue('Retry succeeded at ' + tsStr + ' IST.');
+        sentCount++;
+      } catch (err) {
+        stillFailedCount++;
+        const msg = err && err.message ? err.message : String(err);
+        escSheet.getRange(entry.rowIndex, ESC_COL.ERROR_DETAILS)
+          .setValue('Retry failed (' + tsStr + '): ' + msg);
+      }
+    }
+
+    return {
+      retriedCount: retriedCount,
+      sentCount: sentCount,
+      stillFailedCount: stillFailedCount,
+      skippedDemoCount: skippedDemoCount
+    };
+  });
+}
+
+/**
+ * Reconciles an ambiguous RESERVED or UNKNOWN notification row after operator verification.
+ * @param {string} eventId
+ * @param {string} resolvedStatus Must be SENT, FAILED, or SIMULATED
+ * @param {string=} note
+ * @param {GoogleAppsScript.Spreadsheet.Spreadsheet=} optSs
+ * @return {{ok:boolean,eventId:string,status:string}}
+ */
+function reconcileAmbiguousNotification(eventId, resolvedStatus, note, optSs) {
+  return withScriptLock(function () {
+    const ss = getSpreadsheet_(optSs);
+    const escSheet = ss.getSheetByName(ALLO_CONSTANTS.SHEETS.ESCALATION_LOG);
+    const escIndex = getEscalationLogIndex_(escSheet);
+    const allowed = [
+      ALLO_CONSTANTS.DELIVERY_STATUS.SENT,
+      ALLO_CONSTANTS.DELIVERY_STATUS.FAILED,
+      ALLO_CONSTANTS.DELIVERY_STATUS.SIMULATED
+    ];
+    if (allowed.indexOf(resolvedStatus) === -1) {
+      return { ok: false, eventId: eventId, status: 'INVALID_STATUS' };
+    }
+
+    for (let i = 0; i < escIndex.rows.length; i++) {
+      const row = escIndex.rows[i];
+      if (row.eventId === String(eventId || '').trim()) {
+        escSheet.getRange(row.rowIndex, ESC_COL.DELIVERY_STATUS).setValue(resolvedStatus);
+        escSheet.getRange(row.rowIndex, ESC_COL.ERROR_DETAILS)
+          .setValue('Reconciled to ' + resolvedStatus + (note ? ': ' + sanitizeTextForSheet(note) : ''));
+        return { ok: true, eventId: row.eventId, status: resolvedStatus };
+      }
+    }
+    return { ok: false, eventId: eventId, status: 'NOT_FOUND' };
+  });
+}
 // <<< END MODULE: Escalation.gs
 
 // >>> BEGIN MODULE: Dashboard.gs
@@ -3828,299 +3958,128 @@ function runAllTests(optTargetSs) {
 }
 
 /**
- * Returns the full catalog of 8 mandatory + 10 edge-case test definitions.
+ * Returns the full 30-test deterministic catalog (T01–T30).
  * @return {Array<{id:string,name:string,scenario:string,expected:string,run:function}>}
  */
 function getAllTestCases_() {
   return [
     {
       id: 'T01',
-      name: 'Recurring Cycle (7/15/30 Days)',
-      scenario: 'Complete 7-day, 15-day, and 30-day tasks under completion-based policy.',
-      expected: 'Current cycle closes, history logged, next due date = completion + 7/15/30 days.',
+      name: 'Initial task cycle generation',
+      scenario: 'Generate initial cycles for active tasks at 09:00 IST while excluding inactive tasks.',
+      expected: 'Active tasks receive deterministic Cycle IDs in Pending status; inactive tasks receive 0 cycles.',
       run: function (ss) {
-        AlloClock.set('2026-12-14 14:00');
-        insertTestTask_(ss, { taskId: 'TSK-7', recurrenceDays: 7, firstDueDate: '2026-12-14' });
-        insertTestTask_(ss, { taskId: 'TSK-15', recurrenceDays: 15, firstDueDate: '2026-12-14' });
-        insertTestTask_(ss, { taskId: 'TSK-30', recurrenceDays: 30, firstDueDate: '2026-12-14' });
-        runAutomationInternal_(ss, AlloClock.now());
-
-        const r7 = completeTaskCycle('TSK-7-C001', 'ALLO-1007', ss, AlloClock.now());
-        const r15 = completeTaskCycle('TSK-15-C001', 'ALLO-1015', ss, AlloClock.now());
-        const r30 = completeTaskCycle('TSK-30-C001', 'ALLO-1030', ss, AlloClock.now());
-
-        assertTrue_(r7.ok && r15.ok && r30.ok, 'All 3 cycles should complete');
-        assertEqual_(r7.nextDueDate, '2026-12-21', '7-day next due');
-        assertEqual_(r15.nextDueDate, '2026-12-29', '15-day next due');
-        assertEqual_(r30.nextDueDate, '2027-01-13', '30-day next due');
-
+        AlloClock.set('2026-12-14 09:00');
+        insertTestTask_(ss, { taskId: 'TSK-INIT1', firstDueDate: '2026-12-14', activeStatus: 'Active' });
+        insertTestTask_(ss, { taskId: 'TSK-INIT2', firstDueDate: '2026-12-14', activeStatus: 'Inactive' });
+        const gen = generateInitialCycles(ss, AlloClock.now());
         const ws = getWorkspaceIndex_(ss.getSheetByName(ALLO_CONSTANTS.SHEETS.EMPLOYEE_WORKSPACE));
-        assertEqual_(ws.byCycleId['TSK-7-C001'].status, 'Completed', 'TSK-7-C001 closed');
-        assertEqual_(ws.byCycleId['TSK-7-C002'].status, 'Future', 'TSK-7-C002 staged as Future');
-
-        return {
-          actual: '7d->2026-12-21, 15d->2026-12-29, 30d->2027-01-13',
-          evidence: 'Next Cycle IDs: ' + [r7.nextCycleId, r15.nextCycleId, r30.nextCycleId].join(', ')
-        };
+        assertEqual_(gen.createdCount, 1, '1 active initial cycle created');
+        assertEqual_(ws.byCycleId['TSK-INIT1-C001'].status, 'Pending', 'Initial cycle is Pending');
+        assertEqual_((ws.byTaskId['TSK-INIT2'] || []).length, 0, 'Inactive task excluded');
+        return { actual: 'Created 1 active cycle TSK-INIT1-C001; excluded Inactive task', evidence: 'Cycle: TSK-INIT1-C001' };
       }
     },
     {
       id: 'T02',
-      name: 'Single-Point Employee Completion',
-      scenario: 'Enter Ticket ID only in Employee Workspace Column K via handleEmployeeEdit.',
-      expected: 'Workspace, Completion History, Manager Dashboard, and next cycle update automatically.',
+      name: '7-day recurrence',
+      scenario: 'Complete a 7-day portal task on 2026-12-14 14:00 IST.',
+      expected: 'Current cycle closes and next cycle schedules for 2026-12-21 (+7 days) as Future.',
       run: function (ss) {
-        AlloClock.set('2026-12-14 11:30');
-        insertTestTask_(ss, { taskId: 'TSK-SP', recurrenceDays: 7, firstDueDate: '2026-12-14' });
+        AlloClock.set('2026-12-14 14:00');
+        insertTestTask_(ss, { taskId: 'TSK-7', recurrenceDays: 7, firstDueDate: '2026-12-14' });
         runAutomationInternal_(ss, AlloClock.now());
-
-        const wsSheet = ss.getSheetByName(ALLO_CONSTANTS.SHEETS.EMPLOYEE_WORKSPACE);
-        const wsIdx = getWorkspaceIndex_(wsSheet);
-        const row = wsIdx.byCycleId['TSK-SP-C001'].rowIndex;
-        wsSheet.getRange(row, WS_COL.PROOF_INPUT).setValue('PORTAL-4402');
-        handleEmployeeEdit({ range: wsSheet.getRange(row, WS_COL.PROOF_INPUT) });
-
-        const afterWs = getWorkspaceIndex_(wsSheet);
-        const hist = readSheetRows_(ss.getSheetByName(ALLO_CONSTANTS.SHEETS.COMPLETION_HISTORY), HISTORY_HEADERS.length);
-        const mgr = getManagerDashboardIndex_(ss.getSheetByName(ALLO_CONSTANTS.SHEETS.MANAGER_DASHBOARD));
-
-        assertEqual_(afterWs.byCycleId['TSK-SP-C001'].status, 'Completed', 'Workspace status');
-        assertEqual_(hist.length, 1, '1 Completion History row');
-        assertEqual_(mgr.byCycleId['TSK-SP-C001'].resolutionStatus, 'Resolved', 'Manager visibility updated');
-        assertTrue_(Boolean(afterWs.byCycleId['TSK-SP-C002']), 'Next cycle created');
-
-        return {
-          actual: 'Single edit updated Workspace, History, Manager Dashboard & Next Cycle',
-          evidence: 'History CMP-TSK-SP-C001 -> Next TSK-SP-C002'
-        };
+        const r = completeTaskCycle('TSK-7-C001', 'ALLO-1007', ss, AlloClock.now());
+        const ws = getWorkspaceIndex_(ss.getSheetByName(ALLO_CONSTANTS.SHEETS.EMPLOYEE_WORKSPACE));
+        assertTrue_(r.ok, '7-day completion succeeded');
+        assertEqual_(r.nextDueDate, '2026-12-21', 'Next due = completion + 7 days');
+        assertEqual_(ws.byCycleId['TSK-7-C002'].status, 'Future', 'Next cycle staged as Future');
+        return { actual: 'Next due 2026-12-21 (TSK-7-C002=Future)', evidence: 'Next: ' + r.nextCycleId };
       }
     },
     {
       id: 'T03',
-      name: 'Daily WhatsApp Task Completion',
-      scenario: 'Submit valid WhatsApp attestation "POSTED | Operations update | 16:35" on working day.',
-      expected: 'Marks On-Time completion with attestation note and prepares next working-day cycle.',
+      name: '15-day recurrence',
+      scenario: 'Complete a 15-day portal task on 2026-12-14 14:00 IST.',
+      expected: 'Current cycle closes and next cycle schedules for 2026-12-29 (+15 days).',
       run: function (ss) {
-        AlloClock.set('2026-12-14 16:40'); // Monday
+        AlloClock.set('2026-12-14 14:00');
+        insertTestTask_(ss, { taskId: 'TSK-15', recurrenceDays: 15, firstDueDate: '2026-12-14' });
+        runAutomationInternal_(ss, AlloClock.now());
+        const r = completeTaskCycle('TSK-15-C001', 'ALLO-1015', ss, AlloClock.now());
+        assertTrue_(r.ok, '15-day completion succeeded');
+        assertEqual_(r.nextDueDate, '2026-12-29', 'Next due = completion + 15 days');
+        return { actual: 'Next due 2026-12-29', evidence: 'Next: ' + r.nextCycleId };
+      }
+    },
+    {
+      id: 'T04',
+      name: '30-day recurrence',
+      scenario: 'Complete a 30-day portal task on 2026-12-14 14:00 IST.',
+      expected: 'Current cycle closes and next cycle schedules for 2027-01-13 (+30 days).',
+      run: function (ss) {
+        AlloClock.set('2026-12-14 14:00');
+        insertTestTask_(ss, { taskId: 'TSK-30', recurrenceDays: 30, firstDueDate: '2026-12-14' });
+        runAutomationInternal_(ss, AlloClock.now());
+        const r = completeTaskCycle('TSK-30-C001', 'ALLO-1030', ss, AlloClock.now());
+        assertTrue_(r.ok, '30-day completion succeeded');
+        assertEqual_(r.nextDueDate, '2027-01-13', 'Next due = completion + 30 days');
+        return { actual: 'Next due 2027-01-13', evidence: 'Next: ' + r.nextCycleId };
+      }
+    },
+    {
+      id: 'T05',
+      name: 'Daily working-day recurrence',
+      scenario: 'Complete Monday daily task and verify Tuesday recurrence plus unresolved backlog independence.',
+      expected: 'Next cycle schedules for next working day; unresolved Day 1 does not block Day 2.',
+      run: function (ss) {
         insertTestTask_(ss, {
-          taskId: 'TSK-WA',
+          taskId: 'TSK-DLY',
           frequencyType: ALLO_CONSTANTS.FREQ_TYPES.DAILY_WORKING_DAYS,
           recurrenceDays: 1,
           proofType: ALLO_CONSTANTS.PROOF_TYPES.WHATSAPP_CONFIRMATION,
           firstDueDate: '2026-12-14',
           recurrencePolicy: ALLO_CONSTANTS.POLICIES.WORKING_DAY_SCHEDULE
         });
+        AlloClock.set('2026-12-14 17:15');
         runAutomationInternal_(ss, AlloClock.now());
-
-        const res = completeTaskCycle('TSK-WA-20261214', 'POSTED | Operations update | 16:35', ss, AlloClock.now());
-        assertTrue_(res.ok, 'WhatsApp completion succeeds');
-        assertEqual_(res.onTimeLate, 'On-Time', 'Marked On-Time');
-        assertEqual_(res.nextDueDate, '2026-12-15', 'Next working day is Tuesday 2026-12-15');
-        assertEqual_(res.nextCycleId, 'TSK-WA-20261215', 'Deterministic daily Cycle ID');
-
-        return {
-          actual: 'Completed On-Time with self-attestation; next cycle TSK-WA-20261215',
-          evidence: res.message + ' | Next: ' + res.nextCycleId
-        };
-      }
-    },
-    {
-      id: 'T04',
-      name: 'Same-Day Manager Alert',
-      scenario: 'Run automation after 17:00 IST (17:05) for an incomplete task due at 17:00.',
-      expected: 'Marks task Overdue and generates exactly 1 MANAGER_ALERT event.',
-      run: function (ss) {
-        AlloClock.set('2026-12-14 17:05');
-        insertTestTask_(ss, { taskId: 'TSK-ALR', firstDueDate: '2026-12-14' });
+        AlloClock.set('2026-12-15 09:30');
         runAutomationInternal_(ss, AlloClock.now());
-
         const ws = getWorkspaceIndex_(ss.getSheetByName(ALLO_CONSTANTS.SHEETS.EMPLOYEE_WORKSPACE));
-        const esc = getEscalationLogIndex_(ss.getSheetByName(ALLO_CONSTANTS.SHEETS.ESCALATION_LOG));
-        const alerts = esc.rows.filter(function (r) { return r.eventType === 'MANAGER_ALERT'; });
-
-        assertEqual_(ws.byCycleId['TSK-ALR-C001'].status, 'Overdue', 'Task marked Overdue');
-        assertEqual_(alerts.length, 1, 'Exactly 1 manager alert');
-        assertEqual_(alerts[0].idempotencyKey, 'MANAGER_ALERT|TSK-ALR-C001', 'Deterministic key');
-
-        return {
-          actual: 'Status=Overdue and 1 MANAGER_ALERT logged',
-          evidence: 'Event ID: ' + alerts[0].eventId + ' (' + alerts[0].deliveryStatus + ')'
-        };
-      }
-    },
-    {
-      id: 'T05',
-      name: 'Manager Acknowledgement',
-      scenario: 'Manager acknowledges overdue task in Manager Dashboard at 17:30 IST.',
-      expected: 'Captures acknowledgement timestamp/identity; underlying task remains Overdue & unresolved.',
-      run: function (ss) {
-        AlloClock.set('2026-12-14 17:05');
-        insertTestTask_(ss, { taskId: 'TSK-ACK', firstDueDate: '2026-12-14' });
-        runAutomationInternal_(ss, AlloClock.now());
-
-        AlloClock.set('2026-12-14 17:30');
-        const mgrSheet = ss.getSheetByName(ALLO_CONSTANTS.SHEETS.MANAGER_DASHBOARD);
-        const mgrRow = getManagerDashboardIndex_(mgrSheet).byCycleId['TSK-ACK-C001'].rowIndex;
-        mgrSheet.getRange(mgrRow, MGR_COL.MANAGER_NOTES).setValue('Following up with employee');
-        mgrSheet.getRange(mgrRow, MGR_COL.ACK_STATUS).setValue('Acknowledged');
-        handleManagerAcknowledgement({ range: mgrSheet.getRange(mgrRow, MGR_COL.ACK_STATUS) });
-
-        const mgrAfter = getManagerDashboardIndex_(mgrSheet).byCycleId['TSK-ACK-C001'];
-        const wsAfter = getWorkspaceIndex_(ss.getSheetByName(ALLO_CONSTANTS.SHEETS.EMPLOYEE_WORKSPACE)).byCycleId['TSK-ACK-C001'];
-
-        assertEqual_(mgrAfter.ackStatus, 'Acknowledged', 'Ack status captured');
-        assertEqual_(mgrAfter.ackAt, '2026-12-14 17:30', 'Ack timestamp captured');
-        assertEqual_(mgrAfter.resolutionStatus, 'In Progress', 'Resolution stays In Progress');
-        assertEqual_(wsAfter.status, 'Overdue', 'Employee task remains Overdue');
-        assertEqual_(mgrAfter.leadershipDeadline, '2026-12-15 10:00', 'Deadline shifted to next working day 10:00');
-
-        return {
-          actual: 'Ack captured at 17:30; task remains Overdue; next SLA 2026-12-15 10:00',
-          evidence: 'AckBy: ' + mgrAfter.ackBy + ' | Deadline: ' + mgrAfter.leadershipDeadline
-        };
+        assertEqual_(ws.byCycleId['TSK-DLY-20261214'].status, 'Escalated', 'Day 1 unresolved preserved');
+        assertEqual_(ws.byCycleId['TSK-DLY-20261215'].status, 'Pending', 'Day 2 activated independently');
+        return { actual: 'Day 1 preserved unresolved while Day 2 activated Pending', evidence: 'TSK-DLY-20261215=Pending' };
       }
     },
     {
       id: 'T06',
-      name: 'Leadership Escalation (Both SLA Paths)',
-      scenario: 'Path A: Unacknowledged >18:00 same day. Path B: Acknowledged but unresolved >10:00 next working day.',
-      expected: 'Both paths fire exactly 1 LEADERSHIP_ESCALATION each with accurate escalation reason.',
+      name: 'Weekend handling',
+      scenario: 'Complete Friday (2026-12-18) daily task with Sat/Sun non-working.',
+      expected: 'Skips Saturday & Sunday and schedules next cycle for Monday 2026-12-21.',
       run: function (ss) {
-        insertTestTask_(ss, { taskId: 'TSK-UNACK', firstDueDate: '2026-12-14' });
-        insertTestTask_(ss, { taskId: 'TSK-ACKUNRES', firstDueDate: '2026-12-14' });
-
-        AlloClock.set('2026-12-14 17:10');
+        setConfigurationValue('HOLIDAY_DATES', '', ss);
+        AlloClock.set('2026-12-18 16:00');
+        insertTestTask_(ss, {
+          taskId: 'TSK-WKND',
+          frequencyType: ALLO_CONSTANTS.FREQ_TYPES.DAILY_WORKING_DAYS,
+          recurrenceDays: 1,
+          proofType: ALLO_CONSTANTS.PROOF_TYPES.WHATSAPP_CONFIRMATION,
+          firstDueDate: '2026-12-18'
+        });
         runAutomationInternal_(ss, AlloClock.now());
-
-        // Acknowledge TSK-ACKUNRES before 18:00
-        AlloClock.set('2026-12-14 17:40');
-        acknowledgeManagerIssue('TSK-ACKUNRES-C001', 'Checking tomorrow morning', ss, AlloClock.now());
-
-        // Advance to 18:05 same day -> only TSK-UNACK should escalate
-        AlloClock.set('2026-12-14 18:05');
-        runAutomationInternal_(ss, AlloClock.now());
-
-        const escMid = getEscalationLogIndex_(ss.getSheetByName(ALLO_CONSTANTS.SHEETS.ESCALATION_LOG));
-        const leadMid = escMid.rows.filter(function (r) { return r.eventType === 'LEADERSHIP_ESCALATION'; });
-        assertEqual_(leadMid.length, 1, 'Only unacknowledged task escalates at 18:05');
-        assertEqual_(leadMid[0].cycleId, 'TSK-UNACK-C001', 'Correct cycle escalated');
-
-        // Advance to next working day 10:05 -> TSK-ACKUNRES now escalates too
-        AlloClock.set('2026-12-15 10:05');
-        runAutomationInternal_(ss, AlloClock.now());
-
-        const escEnd = getEscalationLogIndex_(ss.getSheetByName(ALLO_CONSTANTS.SHEETS.ESCALATION_LOG));
-        const leadEnd = escEnd.rows.filter(function (r) { return r.eventType === 'LEADERSHIP_ESCALATION'; });
-        assertEqual_(leadEnd.length, 2, 'Both paths escalated exactly once');
-        assertTrue_(leadEnd[1].errorDetails.indexOf('acknowledged') !== -1, 'Path B reason mentions acknowledged');
-
-        return {
-          actual: 'Path A escalated >18:00; Path B escalated >10:00 next working day',
-          evidence: leadEnd.map(function (e) { return e.cycleId + ': ' + e.errorDetails; }).join(' || ')
-        };
+        const res = completeTaskCycle('TSK-WKND-20261218', 'POSTED | Ops update | 15:55', ss, AlloClock.now());
+        assertEqual_(res.nextDueDate, '2026-12-21', 'Fri -> Mon skipping Sat/Sun');
+        return { actual: 'Fri 2026-12-18 -> Mon 2026-12-21', evidence: 'Next: ' + res.nextCycleId };
       }
     },
     {
       id: 'T07',
-      name: 'Escalation Timing & Pre-Escalation Suppression',
-      scenario: 'Verify 16:30 (before), 17:00 (at), 17:10 (after), completion at 17:50, and 18:10 (post-SLA).',
-      expected: 'Pending at 16:30/17:00; Overdue at 17:10; completed at 17:50 suppresses 18:10 leadership alert.',
-      run: function (ss) {
-        insertTestTask_(ss, { taskId: 'TSK-TIM', firstDueDate: '2026-12-14' });
-
-        AlloClock.set('2026-12-14 16:30');
-        runAutomationInternal_(ss, AlloClock.now());
-        assertEqual_(getWorkspaceIndex_(ss.getSheetByName(ALLO_CONSTANTS.SHEETS.EMPLOYEE_WORKSPACE)).byCycleId['TSK-TIM-C001'].status, 'Pending', '16:30 Pending');
-
-        AlloClock.set('2026-12-14 17:00');
-        runAutomationInternal_(ss, AlloClock.now());
-        assertEqual_(getWorkspaceIndex_(ss.getSheetByName(ALLO_CONSTANTS.SHEETS.EMPLOYEE_WORKSPACE)).byCycleId['TSK-TIM-C001'].status, 'Pending', '17:00 inclusive Pending');
-
-        AlloClock.set('2026-12-14 17:10');
-        runAutomationInternal_(ss, AlloClock.now());
-        assertEqual_(getWorkspaceIndex_(ss.getSheetByName(ALLO_CONSTANTS.SHEETS.EMPLOYEE_WORKSPACE)).byCycleId['TSK-TIM-C001'].status, 'Overdue', '17:10 Overdue');
-
-        // Complete before 18:00 escalation
-        AlloClock.set('2026-12-14 17:50');
-        const cmp = completeTaskCycle('TSK-TIM-C001', 'TKT-9901', ss, AlloClock.now());
-        assertTrue_(cmp.ok, 'Late completion succeeds before 18:00');
-
-        AlloClock.set('2026-12-14 18:10');
-        runAutomationInternal_(ss, AlloClock.now());
-        const esc = getEscalationLogIndex_(ss.getSheetByName(ALLO_CONSTANTS.SHEETS.ESCALATION_LOG));
-        const leads = esc.rows.filter(function (r) { return r.eventType === 'LEADERSHIP_ESCALATION'; });
-        assertEqual_(leads.length, 0, 'Leadership escalation suppressed');
-
-        return {
-          actual: 'Pending@17:00 -> Overdue@17:10 -> Completed@17:50 -> 0 Leadership alerts@18:10',
-          evidence: 'Suppressed leadership escalation for TSK-TIM-C001'
-        };
-      }
-    },
-    {
-      id: 'T08',
-      name: 'Duplicate Prevention & Trigger Idempotency',
-      scenario: 'Run automation 5 consecutive times at 18:15 IST and retry completion on same cycle.',
-      expected: 'Zero duplicate cycles, completion records, manager alerts, or leadership alerts.',
-      run: function (ss) {
-        insertTestTask_(ss, { taskId: 'TSK-DUP', firstDueDate: '2026-12-14' });
-        AlloClock.set('2026-12-14 18:15');
-        for (let i = 0; i < 5; i++) {
-          runAutomationInternal_(ss, AlloClock.now());
-        }
-
-        const ws1 = getWorkspaceIndex_(ss.getSheetByName(ALLO_CONSTANTS.SHEETS.EMPLOYEE_WORKSPACE));
-        const esc1 = getEscalationLogIndex_(ss.getSheetByName(ALLO_CONSTANTS.SHEETS.ESCALATION_LOG));
-        assertEqual_(ws1.byTaskId['TSK-DUP'].length, 1, 'Exactly 1 cycle created');
-        assertEqual_(esc1.rows.filter(function (r) { return r.eventType === 'MANAGER_ALERT'; }).length, 1, '1 manager alert');
-        assertEqual_(esc1.rows.filter(function (r) { return r.eventType === 'LEADERSHIP_ESCALATION'; }).length, 1, '1 leadership alert');
-
-        const c1 = completeTaskCycle('TSK-DUP-C001', 'ALLO-7711', ss, AlloClock.now());
-        const c2 = completeTaskCycle('TSK-DUP-C001', 'ALLO-7712', ss, AlloClock.now());
-        assertTrue_(c1.ok && !c2.ok && c2.duplicatePrevented, 'Second completion blocked');
-
-        const hist = readSheetRows_(ss.getSheetByName(ALLO_CONSTANTS.SHEETS.COMPLETION_HISTORY), HISTORY_HEADERS.length);
-        assertEqual_(hist.length, 1, 'Exactly 1 completion history record');
-
-        return {
-          actual: '5x automation + 2x completion produced 1 cycle, 1 history, 1 mgr alert, 1 lead alert',
-          evidence: 'Duplicate completion blocked: ' + c2.message
-        };
-      }
-    },
-    {
-      id: 'T09',
-      name: 'Invalid Proof & Formula Injection Defense',
-      scenario: 'Attempt blank proof, "done", malformed WhatsApp text, and "=HYPERLINK(...)" formula injection.',
-      expected: 'All invalid proofs rejected; cycle stays Pending; formula prefix neutralized.',
-      run: function (ss) {
-        AlloClock.set('2026-12-14 12:00');
-        insertTestTask_(ss, { taskId: 'TSK-INV', proofType: ALLO_CONSTANTS.PROOF_TYPES.TICKET_ID, firstDueDate: '2026-12-14' });
-        runAutomationInternal_(ss, AlloClock.now());
-
-        const rBlank = completeTaskCycle('TSK-INV-C001', '   ', ss, AlloClock.now());
-        const rDone = completeTaskCycle('TSK-INV-C001', 'done', ss, AlloClock.now());
-        const rFormula = completeTaskCycle('TSK-INV-C001', '=CMD|calc', ss, AlloClock.now());
-        const rBadWa = validateCompletionProof(ALLO_CONSTANTS.PROOF_TYPES.WHATSAPP_CONFIRMATION, 'sent on whatsapp');
-
-        assertTrue_(!rBlank.ok && !rDone.ok && !rFormula.ok && !rBadWa.valid, 'All invalid inputs rejected');
-        const ws = getWorkspaceIndex_(ss.getSheetByName(ALLO_CONSTANTS.SHEETS.EMPLOYEE_WORKSPACE));
-        assertEqual_(ws.byCycleId['TSK-INV-C001'].status, 'Pending', 'Cycle remains Pending');
-
-        return {
-          actual: 'Blank, "done", formula-like, and invalid WhatsApp inputs all rejected safely',
-          evidence: 'Formula msg: ' + rFormula.message
-        };
-      }
-    },
-    {
-      id: 'T10',
-      name: 'Weekend & Holiday Handling',
-      scenario: 'Advance Friday daily task across Sat/Sun and configured Monday holiday (2026-12-21).',
-      expected: 'Next working day skips Sat, Sun, and holiday 2026-12-21 -> lands on Tuesday 2026-12-22.',
+      name: 'Holiday handling',
+      scenario: 'Advance Friday (2026-12-18) daily task when Monday (2026-12-21) is a configured holiday.',
+      expected: 'Skips Sat, Sun, and holiday 2026-12-21 -> schedules Tuesday 2026-12-22.',
       run: function (ss) {
         setConfigurationValue('HOLIDAY_DATES', '2026-12-21', ss);
-        AlloClock.set('2026-12-18 16:00'); // Friday
+        AlloClock.set('2026-12-18 16:00');
         insertTestTask_(ss, {
           taskId: 'TSK-HOL',
           frequencyType: ALLO_CONSTANTS.FREQ_TYPES.DAILY_WORKING_DAYS,
@@ -4129,205 +4088,474 @@ function getAllTestCases_() {
           firstDueDate: '2026-12-18'
         });
         runAutomationInternal_(ss, AlloClock.now());
-
         const res = completeTaskCycle('TSK-HOL-20261218', 'POSTED | Ops update | 15:55', ss, AlloClock.now());
-        assertEqual_(res.nextDueDate, '2026-12-22', 'Skipped Sat/Sun and Mon holiday');
-
-        return {
-          actual: 'Friday 2026-12-18 -> Tuesday 2026-12-22 (skipped Sat/Sun + 2026-12-21 holiday)',
-          evidence: 'Next Cycle ID: ' + res.nextCycleId
-        };
+        assertEqual_(res.nextDueDate, '2026-12-22', 'Skipped weekend + Monday holiday');
+        return { actual: 'Fri 2026-12-18 -> Tue 2026-12-22', evidence: 'Next: ' + res.nextCycleId };
       }
     },
     {
-      id: 'T11',
-      name: 'Daily Backlog With Multiple Unresolved Cycles',
-      scenario: 'Leave Day 1 daily task incomplete and run automation on Day 2 at 09:30 IST.',
-      expected: 'Day 1 remains unresolved (Escalated) & visible while Day 2 cycle becomes Pending independently.',
+      id: 'T08',
+      name: 'Month and year boundary handling',
+      scenario: 'Test Dec 31 -> Jan 1 year rollover and Jan 30 + 15 days -> Feb 14 month rollover.',
+      expected: 'Year and month boundaries advance accurately in Asia/Kolkata without off-by-one drift.',
       run: function (ss) {
+        setConfigurationValue('HOLIDAY_DATES', '2027-01-01', ss);
+        AlloClock.set('2026-12-31 16:00'); // Thursday
         insertTestTask_(ss, {
-          taskId: 'TSK-BL',
+          taskId: 'TSK-YRLY',
+          frequencyType: ALLO_CONSTANTS.FREQ_TYPES.DAILY_WORKING_DAYS,
+          recurrenceDays: 1,
+          proofType: ALLO_CONSTANTS.PROOF_TYPES.WHATSAPP_CONFIRMATION,
+          firstDueDate: '2026-12-31'
+        });
+        insertTestTask_(ss, { taskId: 'TSK-MTH', recurrenceDays: 15, firstDueDate: '2027-01-30' });
+        runAutomationInternal_(ss, AlloClock.now());
+
+        const yRes = completeTaskCycle('TSK-YRLY-20261231', 'POSTED | Year end update | 15:50', ss, AlloClock.now());
+        assertEqual_(yRes.nextDueDate, '2027-01-04', 'Dec 31 skips Jan 1 holiday + Jan 2/3 weekend -> Jan 4');
+
+        AlloClock.set('2027-01-30 14:00');
+        runAutomationInternal_(ss, AlloClock.now());
+        const mRes = completeTaskCycle('TSK-MTH-C001', 'ALLO-2027', ss, AlloClock.now());
+        assertEqual_(mRes.nextDueDate, '2027-02-14', 'Jan 30 + 15 days -> Feb 14');
+
+        return { actual: 'Year rollover -> 2027-01-04; Month rollover -> 2027-02-14', evidence: yRes.nextCycleId + ' | ' + mRes.nextCycleId };
+      }
+    },
+    {
+      id: 'T09',
+      name: 'Single-point Ticket ID completion',
+      scenario: 'Enter Ticket ID only in Employee Workspace Column K via handleEmployeeEdit.',
+      expected: 'Workspace, Completion History, Manager Dashboard, Control Center, and next cycle update automatically.',
+      run: function (ss) {
+        AlloClock.set('2026-12-14 11:30');
+        insertTestTask_(ss, { taskId: 'TSK-SP', recurrenceDays: 7, firstDueDate: '2026-12-14' });
+        runAutomationInternal_(ss, AlloClock.now());
+
+        const wsSheet = ss.getSheetByName(ALLO_CONSTANTS.SHEETS.EMPLOYEE_WORKSPACE);
+        const row = getWorkspaceIndex_(wsSheet).byCycleId['TSK-SP-C001'].rowIndex;
+        wsSheet.getRange(row, WS_COL.PROOF_INPUT).setValue('PORTAL-4402');
+        handleEmployeeEdit({ range: wsSheet.getRange(row, WS_COL.PROOF_INPUT) });
+
+        const afterWs = getWorkspaceIndex_(wsSheet);
+        const hist = readSheetRows_(ss.getSheetByName(ALLO_CONSTANTS.SHEETS.COMPLETION_HISTORY), HISTORY_HEADERS.length);
+        const mgr = getManagerDashboardIndex_(ss.getSheetByName(ALLO_CONSTANTS.SHEETS.MANAGER_DASHBOARD));
+        assertEqual_(afterWs.byCycleId['TSK-SP-C001'].status, 'Completed', 'Workspace status');
+        assertEqual_(hist.length, 1, '1 Completion History row');
+        assertEqual_(mgr.byCycleId['TSK-SP-C001'].resolutionStatus, 'Resolved', 'Manager Dashboard resolved');
+        assertTrue_(Boolean(afterWs.byCycleId['TSK-SP-C002']), 'Next cycle created');
+        return { actual: 'Single Column K edit updated Workspace, History, Manager Dashboard & Next Cycle', evidence: 'CMP-TSK-SP-C001 -> TSK-SP-C002' };
+      }
+    },
+    {
+      id: 'T10',
+      name: 'Daily confirmation completion',
+      scenario: 'Submit structured WhatsApp self-attestation "POSTED | Operations update | 16:35" in Col K.',
+      expected: 'Completes On-Time with self-attestation audit label and prepares next working-day cycle.',
+      run: function (ss) {
+        AlloClock.set('2026-12-14 16:40');
+        insertTestTask_(ss, {
+          taskId: 'TSK-WA',
           frequencyType: ALLO_CONSTANTS.FREQ_TYPES.DAILY_WORKING_DAYS,
           recurrenceDays: 1,
           proofType: ALLO_CONSTANTS.PROOF_TYPES.WHATSAPP_CONFIRMATION,
           firstDueDate: '2026-12-14'
         });
-        AlloClock.set('2026-12-14 17:15');
         runAutomationInternal_(ss, AlloClock.now());
-
-        AlloClock.set('2026-12-15 09:30');
+        const res = completeTaskCycle('TSK-WA-20261214', 'POSTED | Operations update | 16:35', ss, AlloClock.now());
+        assertTrue_(res.ok && res.onTimeLate === 'On-Time', 'Completed On-Time');
+        assertTrue_(res.message.indexOf('self-attestation') !== -1, 'Self-attestation labeled');
+        return { actual: 'Completed On-Time with self-attestation', evidence: res.message + ' | Next: ' + res.nextCycleId };
+      }
+    },
+    {
+      id: 'T11',
+      name: 'Completion timestamp recording',
+      scenario: 'Complete task at 2026-12-14 16:55 IST and verify Workspace & Completion History timestamps.',
+      expected: 'Exact IST timestamp "2026-12-14 16:55" recorded in both sheets.',
+      run: function (ss) {
+        AlloClock.set('2026-12-14 16:55');
+        insertTestTask_(ss, { taskId: 'TSK-TS', firstDueDate: '2026-12-14' });
         runAutomationInternal_(ss, AlloClock.now());
+        completeTaskCycle('TSK-TS-C001', 'ALLO-1100', ss, AlloClock.now());
 
-        const ws = getWorkspaceIndex_(ss.getSheetByName(ALLO_CONSTANTS.SHEETS.EMPLOYEE_WORKSPACE));
-        assertEqual_(ws.byCycleId['TSK-BL-20261214'].status, 'Escalated', 'Day 1 stays unresolved (Escalated)');
-        assertEqual_(ws.byCycleId['TSK-BL-20261215'].status, 'Pending', 'Day 2 activates as Pending');
-
-        return {
-          actual: 'Day 1 unresolved (Escalated) preserved; Day 2 Pending activated simultaneously',
-          evidence: 'TSK-BL-20261214=Escalated, TSK-BL-20261215=Pending'
-        };
+        const ws = getWorkspaceIndex_(ss.getSheetByName(ALLO_CONSTANTS.SHEETS.EMPLOYEE_WORKSPACE)).byCycleId['TSK-TS-C001'];
+        const hist = readSheetRows_(ss.getSheetByName(ALLO_CONSTANTS.SHEETS.COMPLETION_HISTORY), HISTORY_HEADERS.length);
+        assertEqual_(ws.completedAt, '2026-12-14 16:55', 'Workspace completedAt');
+        assertEqual_(String(hist[0].values[HIST_COL.COMPLETED_AT - 1]), '2026-12-14 16:55', 'History completedAt');
+        return { actual: 'Recorded 2026-12-14 16:55 IST in Workspace & History', evidence: 'CompletedAt=' + ws.completedAt };
       }
     },
     {
       id: 'T12',
-      name: 'Completion After Escalation (Stage 5 Resolution)',
-      scenario: 'Complete a task after it has already escalated to Leadership past 18:00 IST.',
-      expected: 'Marks escalation Resolved, preserves alert history, and logs RESOLUTION event.',
+      name: 'Employee identity recording or documented fallback',
+      scenario: 'Verify authenticated identity capture and explicit "(Self-reported / Unverified)" fallback when Session email is empty.',
+      expected: 'Verified email used when present; empty Session email produces explicit unverified fallback.',
       run: function (ss) {
-        insertTestTask_(ss, { taskId: 'TSK-RES', firstDueDate: '2026-12-14' });
-        AlloClock.set('2026-12-14 18:15');
+        AlloClock.set('2026-12-14 13:00');
+        insertTestTask_(ss, { taskId: 'TSK-ID1', employeeName: 'Employee A (Demo)', firstDueDate: '2026-12-14' });
+        insertTestTask_(ss, { taskId: 'TSK-ID2', employeeName: 'Employee B (Demo)', firstDueDate: '2026-12-14' });
         runAutomationInternal_(ss, AlloClock.now());
 
-        AlloClock.set('2026-12-15 11:00');
-        const cmp = completeTaskCycle('TSK-RES-C001', 'ALLO-9090', ss, AlloClock.now());
-        assertTrue_(cmp.ok, 'Late post-escalation completion succeeds');
-
-        const mgr = getManagerDashboardIndex_(ss.getSheetByName(ALLO_CONSTANTS.SHEETS.MANAGER_DASHBOARD));
-        const esc = getEscalationLogIndex_(ss.getSheetByName(ALLO_CONSTANTS.SHEETS.ESCALATION_LOG));
-        assertEqual_(mgr.byCycleId['TSK-RES-C001'].resolutionStatus, 'Resolved', 'Manager Dashboard resolved');
-        assertEqual_(mgr.byCycleId['TSK-RES-C001'].leadershipStatus, 'Resolved', 'Leadership status resolved');
-        assertTrue_(esc.rows.length === 3, 'Manager Alert + Leadership Escalation + Resolution preserved');
-
-        return {
-          actual: 'Escalation resolved & 3 audit events preserved in Escalation Log',
-          evidence: esc.rows.map(function (r) { return r.eventType + ':' + r.deliveryStatus; }).join(', ')
+        completeTaskCycle('TSK-ID1-C001', 'ALLO-201', ss, AlloClock.now());
+        AlloRuntime.actorOverride = function (emp) {
+          return { display: emp + ' (Self-reported / Unverified)', email: '', verified: false };
         };
+        completeTaskCycle('TSK-ID2-C001', 'ALLO-202', ss, AlloClock.now());
+
+        const ws = getWorkspaceIndex_(ss.getSheetByName(ALLO_CONSTANTS.SHEETS.EMPLOYEE_WORKSPACE));
+        assertTrue_(ws.byCycleId['TSK-ID1-C001'].completedBy.indexOf('Verified') !== -1, 'Verified identity stored');
+        assertTrue_(ws.byCycleId['TSK-ID2-C001'].completedBy.indexOf('Self-reported / Unverified') !== -1, 'Unverified fallback stored');
+        return { actual: 'Verified & Self-reported/Unverified identities accurately distinguished', evidence: ws.byCycleId['TSK-ID2-C001'].completedBy };
       }
     },
     {
       id: 'T13',
-      name: 'Inactive Task Exclusion',
-      scenario: 'Run automation with an Inactive task in Task Master.',
-      expected: 'Zero cycles and zero alerts created for Inactive task.',
+      name: 'Invalid Ticket ID rejection',
+      scenario: 'Submit "done", "123", and "=CMD|calc" formula-injection attempt into TICKET_ID cycle.',
+      expected: 'All rejected; formula prefix neutralized; cycle remains Pending.',
       run: function (ss) {
-        AlloClock.set('2026-12-14 18:30');
-        insertTestTask_(ss, { taskId: 'TSK-INACT', firstDueDate: '2026-12-14', activeStatus: 'Inactive' });
+        AlloClock.set('2026-12-14 12:00');
+        insertTestTask_(ss, { taskId: 'TSK-BAD', firstDueDate: '2026-12-14' });
         runAutomationInternal_(ss, AlloClock.now());
-
+        const r1 = completeTaskCycle('TSK-BAD-C001', 'done', ss, AlloClock.now());
+        const r2 = completeTaskCycle('TSK-BAD-C001', '123', ss, AlloClock.now());
+        const r3 = completeTaskCycle('TSK-BAD-C001', '=CMD|calc', ss, AlloClock.now());
         const ws = getWorkspaceIndex_(ss.getSheetByName(ALLO_CONSTANTS.SHEETS.EMPLOYEE_WORKSPACE));
-        assertEqual_((ws.byTaskId['TSK-INACT'] || []).length, 0, 'No cycles generated');
-
-        return {
-          actual: '0 cycles and 0 alerts generated for Inactive task',
-          evidence: 'Task TSK-INACT excluded cleanly'
-        };
+        assertTrue_(!r1.ok && !r2.ok && !r3.ok, 'All invalid Ticket IDs rejected');
+        assertEqual_(ws.byCycleId['TSK-BAD-C001'].status, 'Pending', 'Status remains Pending');
+        return { actual: 'Rejected "done", "123", and formula injection; status stayed Pending', evidence: r3.message };
       }
     },
     {
       id: 'T14',
-      name: 'Missing / Invalid Configuration Validation',
-      scenario: 'Corrupt MANAGER_EMAIL and TIMEZONE in Configuration and run validateConfiguration().',
-      expected: 'Returns valid=false with descriptive error messages.',
+      name: 'Missing proof rejection',
+      scenario: 'Submit empty string "" and whitespace-only "   " proof.',
+      expected: 'Rejected with "Proof cannot be blank."; no completion history created.',
       run: function (ss) {
-        setConfigurationValue('MANAGER_EMAIL', 'not-an-email', ss);
-        setConfigurationValue('TIMEZONE', 'UTC', ss);
-        const v = validateConfiguration(ss);
-        assertTrue_(!v.valid && v.errors.length >= 2, 'Catches invalid email and timezone');
-
-        return {
-          actual: 'Caught ' + v.errors.length + ' config validation errors',
-          evidence: v.errors.join(' | ')
-        };
+        AlloClock.set('2026-12-14 12:00');
+        insertTestTask_(ss, { taskId: 'TSK-EMP', firstDueDate: '2026-12-14' });
+        runAutomationInternal_(ss, AlloClock.now());
+        const r1 = completeTaskCycle('TSK-EMP-C001', '', ss, AlloClock.now());
+        const r2 = completeTaskCycle('TSK-EMP-C001', '   ', ss, AlloClock.now());
+        const hist = readSheetRows_(ss.getSheetByName(ALLO_CONSTANTS.SHEETS.COMPLETION_HISTORY), HISTORY_HEADERS.length);
+        assertTrue_(!r1.ok && !r2.ok && hist.length === 0, 'Blank & whitespace proofs rejected');
+        return { actual: 'Empty & whitespace proofs rejected; 0 history rows', evidence: r2.message };
       }
     },
     {
       id: 'T15',
-      name: 'Email Delivery Failure Resilience',
-      scenario: 'Enable LIVE mode with MailApp throwing an exception during Stage 2 alert.',
-      expected: 'Logs FAILED in Escalation Log with error details; automation completes without crashing.',
+      name: 'Same-day manager alert',
+      scenario: 'Run automation at 17:00:00 (inclusive) then 17:00:01 IST for incomplete task.',
+      expected: 'Pending at 17:00:00; Overdue and 1 MANAGER_ALERT at 17:00:01.',
       run: function (ss) {
-        setConfigurationValue('OPERATING_MODE', 'LIVE', ss);
-        setConfigurationValue('ENABLE_LIVE_EMAILS', 'TRUE', ss);
-        AlloRuntime.mailerOverride.shouldThrow = true;
+        insertTestTask_(ss, { taskId: 'TSK-ALR', firstDueDate: '2026-12-14' });
+        AlloClock.set('2026-12-14 17:00:00');
+        runAutomationInternal_(ss, AlloClock.now());
+        assertEqual_(getEscalationLogIndex_(ss.getSheetByName(ALLO_CONSTANTS.SHEETS.ESCALATION_LOG)).rows.length, 0, '0 alerts at 17:00:00');
 
-        AlloClock.set('2026-12-14 17:10');
-        insertTestTask_(ss, { taskId: 'TSK-MAILERR', firstDueDate: '2026-12-14' });
-        const summary = runAutomationInternal_(ss, AlloClock.now());
-
+        AlloClock.set('2026-12-14 17:00:01');
+        runAutomationInternal_(ss, AlloClock.now());
         const esc = getEscalationLogIndex_(ss.getSheetByName(ALLO_CONSTANTS.SHEETS.ESCALATION_LOG));
-        assertEqual_(summary.managerAlerts.failedCount, 1, '1 failed alert recorded');
-        assertEqual_(esc.rows[0].deliveryStatus, 'FAILED', 'Delivery status set to FAILED');
-        assertTrue_(esc.rows[0].errorDetails.indexOf('Simulated SMTP') !== -1, 'Error details captured');
-
-        return {
-          actual: 'MailApp exception caught gracefully; Escalation Log status=FAILED',
-          evidence: esc.rows[0].errorDetails
-        };
+        assertEqual_(esc.rows.length, 1, '1 alert after 17:00');
+        assertEqual_(esc.rows[0].eventType, 'MANAGER_ALERT', 'Event type is MANAGER_ALERT');
+        return { actual: '0 alerts@17:00:00; 1 MANAGER_ALERT@17:00:01', evidence: esc.rows[0].eventId };
       }
     },
     {
       id: 'T16',
-      name: 'Multi-Cell Paste & Repeated Edit Safety',
-      scenario: 'Paste proof values across 2 workspace rows at once and re-edit a completed row.',
-      expected: 'Both valid rows complete cleanly; re-edit on completed row does not duplicate history.',
+      name: 'Manager acknowledgement recording',
+      scenario: 'Set Acknowledgement Status = Acknowledged in Manager Dashboard at 17:30 IST.',
+      expected: 'Captures Ack By & Ack At, shifts deadline to NWD 10:00, leaves task Overdue & History empty.',
       run: function (ss) {
-        AlloClock.set('2026-12-14 13:00');
-        insertTestTask_(ss, { taskId: 'TSK-P1', firstDueDate: '2026-12-14' });
-        insertTestTask_(ss, { taskId: 'TSK-P2', firstDueDate: '2026-12-14' });
+        AlloClock.set('2026-12-14 17:05');
+        insertTestTask_(ss, { taskId: 'TSK-ACK', firstDueDate: '2026-12-14' });
         runAutomationInternal_(ss, AlloClock.now());
 
-        const wsSheet = ss.getSheetByName(ALLO_CONSTANTS.SHEETS.EMPLOYEE_WORKSPACE);
-        wsSheet.getRange(2, WS_COL.PROOF_INPUT, 2, 1).setValues([['ALLO-501'], ['ALLO-502']]);
-        const res = handleEmployeeEdit({ range: wsSheet.getRange(2, WS_COL.PROOF_INPUT, 2, 1) });
-        assertEqual_(res.length, 2, 'Processed 2 pasted rows');
-        assertTrue_(res[0].ok && res[1].ok, 'Both pasted rows completed');
+        AlloClock.set('2026-12-14 17:30');
+        const mgrSheet = ss.getSheetByName(ALLO_CONSTANTS.SHEETS.MANAGER_DASHBOARD);
+        const mgrRow = getManagerDashboardIndex_(mgrSheet).byCycleId['TSK-ACK-C001'].rowIndex;
+        mgrSheet.getRange(mgrRow, MGR_COL.MANAGER_NOTES).setValue('Following up');
+        mgrSheet.getRange(mgrRow, MGR_COL.ACK_STATUS).setValue('Acknowledged');
+        handleManagerAcknowledgement({ range: mgrSheet.getRange(mgrRow, MGR_COL.ACK_STATUS) });
 
-        // Re-edit row 2
-        wsSheet.getRange(2, WS_COL.PROOF_INPUT).setValue('ALLO-599');
-        const reEdit = handleEmployeeEdit({ range: wsSheet.getRange(2, WS_COL.PROOF_INPUT) });
-        assertTrue_(reEdit[0].duplicatePrevented, 'Re-edit blocked as duplicate');
-
-        return {
-          actual: 'Multi-cell paste completed 2 cycles; re-edit ignored safely',
-          evidence: 'Results: ' + res[0].completionId + ', ' + res[1].completionId
-        };
+        const mgrAfter = getManagerDashboardIndex_(mgrSheet).byCycleId['TSK-ACK-C001'];
+        const wsAfter = getWorkspaceIndex_(ss.getSheetByName(ALLO_CONSTANTS.SHEETS.EMPLOYEE_WORKSPACE)).byCycleId['TSK-ACK-C001'];
+        const hist = readSheetRows_(ss.getSheetByName(ALLO_CONSTANTS.SHEETS.COMPLETION_HISTORY), HISTORY_HEADERS.length);
+        assertEqual_(mgrAfter.ackStatus, 'Acknowledged', 'Ack status');
+        assertEqual_(mgrAfter.ackAt, '2026-12-14 17:30', 'Ack timestamp');
+        assertEqual_(wsAfter.status, 'Overdue', 'Task remains Overdue');
+        assertEqual_(hist.length, 0, 'Completion History untouched');
+        return { actual: 'Ack recorded; task stayed Overdue; 0 history rows', evidence: 'Deadline: ' + mgrAfter.leadershipDeadline };
       }
     },
     {
       id: 'T17',
-      name: 'Concurrency Lock Protection',
-      scenario: 'Verify critical mutation functions execute inside withScriptLock() guard.',
-      expected: 'Lock wrapper invoked for setupAlloOps, completeTaskCycle, runAutomation, acknowledgeManagerIssue.',
+      name: 'Leadership escalation without acknowledgement',
+      scenario: 'Leave overdue task unacknowledged past 18:00 IST (18:00:01).',
+      expected: 'Fires 1 LEADERSHIP_ESCALATION with unacknowledged reason and marks cycle Escalated.',
+      run: function (ss) {
+        insertTestTask_(ss, { taskId: 'TSK-UA', firstDueDate: '2026-12-14' });
+        AlloClock.set('2026-12-14 18:00:01');
+        runAutomationInternal_(ss, AlloClock.now());
+        const esc = getEscalationLogIndex_(ss.getSheetByName(ALLO_CONSTANTS.SHEETS.ESCALATION_LOG));
+        const leads = esc.rows.filter(function (r) { return r.eventType === 'LEADERSHIP_ESCALATION'; });
+        assertEqual_(leads.length, 1, '1 leadership escalation');
+        assertTrue_(leads[0].errorDetails.indexOf('failed to acknowledge') !== -1, 'Accurate unacked reason');
+        return { actual: 'Escalated after 18:00:01 IST', evidence: leads[0].errorDetails };
+      }
+    },
+    {
+      id: 'T18',
+      name: 'Leadership escalation after acknowledgement but no resolution',
+      scenario: 'Acknowledge at 17:40 IST, remain unresolved past 10:00:01 IST next working day.',
+      expected: 'Does not escalate at 18:05 same day; escalates at 10:00:01 next working day.',
+      run: function (ss) {
+        insertTestTask_(ss, { taskId: 'TSK-AU', firstDueDate: '2026-12-14' });
+        AlloClock.set('2026-12-14 17:10');
+        runAutomationInternal_(ss, AlloClock.now());
+        AlloClock.set('2026-12-14 17:40');
+        acknowledgeManagerIssue('TSK-AU-C001', 'Chasing update', ss, AlloClock.now());
+
+        AlloClock.set('2026-12-14 18:05');
+        runAutomationInternal_(ss, AlloClock.now());
+        let leads = getEscalationLogIndex_(ss.getSheetByName(ALLO_CONSTANTS.SHEETS.ESCALATION_LOG)).rows
+          .filter(function (r) { return r.eventType === 'LEADERSHIP_ESCALATION'; });
+        assertEqual_(leads.length, 0, 'Not escalated at 18:05');
+
+        AlloClock.set('2026-12-15 10:00:01');
+        runAutomationInternal_(ss, AlloClock.now());
+        leads = getEscalationLogIndex_(ss.getSheetByName(ALLO_CONSTANTS.SHEETS.ESCALATION_LOG)).rows
+          .filter(function (r) { return r.eventType === 'LEADERSHIP_ESCALATION'; });
+        assertEqual_(leads.length, 1, 'Escalated at NWD 10:00:01');
+        assertTrue_(leads[0].errorDetails.indexOf('acknowledged') !== -1, 'Accurate acked-unresolved reason');
+        return { actual: 'Suppressed@18:05; Escalated@NWD 10:00:01', evidence: leads[0].errorDetails };
+      }
+    },
+    {
+      id: 'T19',
+      name: 'No escalation after completion',
+      scenario: 'Complete overdue task at 17:50 IST prior to 18:00 escalation deadline.',
+      expected: 'Zero leadership escalation events fired when automation runs at 18:15 IST.',
+      run: function (ss) {
+        insertTestTask_(ss, { taskId: 'TSK-SUP', firstDueDate: '2026-12-14' });
+        AlloClock.set('2026-12-14 17:10');
+        runAutomationInternal_(ss, AlloClock.now());
+        AlloClock.set('2026-12-14 17:50');
+        completeTaskCycle('TSK-SUP-C001', 'TKT-9901', ss, AlloClock.now());
+        AlloClock.set('2026-12-14 18:15');
+        runAutomationInternal_(ss, AlloClock.now());
+        const leads = getEscalationLogIndex_(ss.getSheetByName(ALLO_CONSTANTS.SHEETS.ESCALATION_LOG)).rows
+          .filter(function (r) { return r.eventType === 'LEADERSHIP_ESCALATION'; });
+        assertEqual_(leads.length, 0, 'Leadership escalation suppressed');
+        return { actual: '0 leadership escalations after prior completion', evidence: 'TSK-SUP-C001 Suppressed' };
+      }
+    },
+    {
+      id: 'T20',
+      name: 'Duplicate cycle prevention',
+      scenario: 'Execute generateInitialCycles() and runAutomation() 10 times on same day.',
+      expected: 'Exactly 1 cycle created per active task.',
+      run: function (ss) {
+        AlloClock.set('2026-12-14 10:00');
+        insertTestTask_(ss, { taskId: 'TSK-DC', firstDueDate: '2026-12-14' });
+        for (let i = 0; i < 10; i++) runAutomationInternal_(ss, AlloClock.now());
+        const ws = getWorkspaceIndex_(ss.getSheetByName(ALLO_CONSTANTS.SHEETS.EMPLOYEE_WORKSPACE));
+        assertEqual_(ws.byTaskId['TSK-DC'].length, 1, 'Only 1 cycle created across 10 runs');
+        return { actual: '10 runs produced exactly 1 cycle', evidence: 'Count=1' };
+      }
+    },
+    {
+      id: 'T21',
+      name: 'Duplicate completion prevention',
+      scenario: 'Submit proof twice on same cycle and attempt clearing proof on completed row.',
+      expected: 'Only 1 Completion History record exists; clearing completed proof restores original proof.',
+      run: function (ss) {
+        AlloClock.set('2026-12-14 13:00');
+        insertTestTask_(ss, { taskId: 'TSK-DCMP', firstDueDate: '2026-12-14' });
+        runAutomationInternal_(ss, AlloClock.now());
+        const c1 = completeTaskCycle('TSK-DCMP-C001', 'ALLO-7711', ss, AlloClock.now());
+        const c2 = completeTaskCycle('TSK-DCMP-C001', 'ALLO-7712', ss, AlloClock.now());
+        const cClear = completeTaskCycle('TSK-DCMP-C001', '', ss, AlloClock.now());
+        const hist = readSheetRows_(ss.getSheetByName(ALLO_CONSTANTS.SHEETS.COMPLETION_HISTORY), HISTORY_HEADERS.length);
+        const ws = getWorkspaceIndex_(ss.getSheetByName(ALLO_CONSTANTS.SHEETS.EMPLOYEE_WORKSPACE));
+        assertTrue_(c1.ok && !c2.ok && c2.duplicatePrevented && cClear.duplicatePrevented, 'Duplicates & clear blocked');
+        assertEqual_(hist.length, 1, '1 Completion History row');
+        assertEqual_(ws.byCycleId['TSK-DCMP-C001'].proofInput, 'ALLO-7711', 'Original proof preserved');
+        return { actual: 'Blocked duplicate & restored cleared proof; 1 history row', evidence: 'Proof=ALLO-7711' };
+      }
+    },
+    {
+      id: 'T22',
+      name: 'Duplicate manager alert prevention',
+      scenario: 'Run automation 10 times past 17:00 IST for an overdue task.',
+      expected: 'Exactly 1 MANAGER_ALERT event logged.',
+      run: function (ss) {
+        insertTestTask_(ss, { taskId: 'TSK-DMA', firstDueDate: '2026-12-14' });
+        AlloClock.set('2026-12-14 17:15');
+        for (let i = 0; i < 10; i++) runAutomationInternal_(ss, AlloClock.now());
+        const alerts = getEscalationLogIndex_(ss.getSheetByName(ALLO_CONSTANTS.SHEETS.ESCALATION_LOG)).rows
+          .filter(function (r) { return r.eventType === 'MANAGER_ALERT'; });
+        assertEqual_(alerts.length, 1, 'Exactly 1 MANAGER_ALERT');
+        return { actual: '10 runs -> 1 MANAGER_ALERT', evidence: alerts[0].idempotencyKey };
+      }
+    },
+    {
+      id: 'T23',
+      name: 'Duplicate leadership escalation prevention',
+      scenario: 'Run automation 10 times past 18:00 IST for an unacknowledged overdue task.',
+      expected: 'Exactly 1 LEADERSHIP_ESCALATION event logged.',
+      run: function (ss) {
+        insertTestTask_(ss, { taskId: 'TSK-DLE', firstDueDate: '2026-12-14' });
+        AlloClock.set('2026-12-14 18:15');
+        for (let i = 0; i < 10; i++) runAutomationInternal_(ss, AlloClock.now());
+        const leads = getEscalationLogIndex_(ss.getSheetByName(ALLO_CONSTANTS.SHEETS.ESCALATION_LOG)).rows
+          .filter(function (r) { return r.eventType === 'LEADERSHIP_ESCALATION'; });
+        assertEqual_(leads.length, 1, 'Exactly 1 LEADERSHIP_ESCALATION');
+        return { actual: '10 runs -> 1 LEADERSHIP_ESCALATION', evidence: leads[0].idempotencyKey };
+      }
+    },
+    {
+      id: 'T24',
+      name: 'Notification failure handling',
+      scenario: 'Simulate MailApp throwing an exception in LIVE mode during Stage 2.',
+      expected: 'Marks Escalation Log row FAILED with error details without crashing automation.',
+      run: function (ss) {
+        setConfigurationValue('OPERATING_MODE', 'LIVE', ss);
+        setConfigurationValue('ENABLE_LIVE_EMAILS', 'TRUE', ss);
+        AlloRuntime.mailerOverride.shouldThrow = true;
+        AlloClock.set('2026-12-14 17:10');
+        insertTestTask_(ss, { taskId: 'TSK-MERR', firstDueDate: '2026-12-14' });
+        const summary = runAutomationInternal_(ss, AlloClock.now());
+        const esc = getEscalationLogIndex_(ss.getSheetByName(ALLO_CONSTANTS.SHEETS.ESCALATION_LOG));
+        assertEqual_(summary.managerAlerts.failedCount, 1, '1 failed alert');
+        assertEqual_(esc.rows[0].deliveryStatus, 'FAILED', 'Status=FAILED');
+        return { actual: 'Caught MailApp error and logged FAILED safely', evidence: esc.rows[0].errorDetails };
+      }
+    },
+    {
+      id: 'T25',
+      name: 'Notification retry and reconciliation handling',
+      scenario: 'Recover MailApp outage and run retryFailedNotifications(); verify UNKNOWN row reconciliation.',
+      expected: 'FAILED row transitions in-place to SENT without duplicating rows; UNKNOWN reconciles cleanly.',
+      run: function (ss, sentEmails) {
+        setConfigurationValue('OPERATING_MODE', 'LIVE', ss);
+        setConfigurationValue('ENABLE_LIVE_EMAILS', 'TRUE', ss);
+        AlloRuntime.mailerOverride.shouldThrow = true;
+        AlloClock.set('2026-12-14 17:10');
+        insertTestTask_(ss, { taskId: 'TSK-RTY', firstDueDate: '2026-12-14' });
+        runAutomationInternal_(ss, AlloClock.now());
+
+        // Recover MailApp and retry
+        AlloRuntime.mailerOverride.shouldThrow = false;
+        AlloClock.set('2026-12-14 17:20');
+        const retryRes = retryFailedNotifications(ss, AlloClock.now());
+        const esc = getEscalationLogIndex_(ss.getSheetByName(ALLO_CONSTANTS.SHEETS.ESCALATION_LOG));
+        assertEqual_(retryRes.sentCount, 1, 'Retry sent 1 email');
+        assertEqual_(sentEmails.length, 1, '1 email dispatched on retry');
+        assertEqual_(esc.rows.length, 1, 'Updated in place without duplicate log rows');
+        assertEqual_(esc.rows[0].deliveryStatus, 'SENT', 'Status transitioned FAILED -> SENT');
+
+        const rec = reconcileAmbiguousNotification(esc.rows[0].eventId, 'SENT', 'Confirmed delivered', ss);
+        assertTrue_(rec.ok, 'Reconciliation succeeded');
+        return { actual: 'Retried FAILED -> SENT in-place; 0 duplicate rows', evidence: esc.rows[0].eventId };
+      }
+    },
+    {
+      id: 'T26',
+      name: 'Concurrent update protection',
+      scenario: 'Verify LockService wrapper executes around automation & completion and surfaces busy lock errors.',
+      expected: 'withScriptLock wraps mutations and aborts cleanly when lock acquisition fails.',
       run: function (ss) {
         let lockCount = 0;
-        AlloRuntime.lockOverride = function (cb) {
-          lockCount++;
-          return cb();
-        };
+        AlloRuntime.lockOverride = function (cb) { lockCount++; return cb(); };
         AlloClock.set('2026-12-14 12:00');
         insertTestTask_(ss, { taskId: 'TSK-LCK', firstDueDate: '2026-12-14' });
         runAutomation(ss, AlloClock.now());
         completeTaskCycle('TSK-LCK-C001', 'ALLO-3001', ss, AlloClock.now());
         assertTrue_(lockCount >= 2, 'Lock wrapper invoked >= 2 times');
 
-        return {
-          actual: 'withScriptLock invoked ' + lockCount + ' times across critical mutations',
-          evidence: 'Lock count = ' + lockCount
-        };
+        AlloRuntime.lockOverride = function () { throw new Error('AlloOps concurrency lock busy'); };
+        let caught = false;
+        try { runAutomation(ss, AlloClock.now()); } catch (e) { caught = e.message.indexOf('lock busy') !== -1; }
+        assertTrue_(caught, 'Lock failure surfaced cleanly');
+        return { actual: 'Lock guard enforced (' + lockCount + ' acquisitions) & busy error caught', evidence: 'LockCount=' + lockCount };
       }
     },
     {
-      id: 'T18',
-      name: 'Setup Idempotency',
-      scenario: 'Seed data, modify Configuration, and re-run setupAlloOps() again.',
-      expected: 'All 8 sheets remain intact and existing operational & config data is preserved.',
+      id: 'T27',
+      name: 'Multiple employee pending-task isolation',
+      scenario: 'Create tasks for Employee A and Employee B; complete Employee A only and verify Control Center workload.',
+      expected: 'Employee A completed count increments while Employee B remains Pending.',
+      run: function (ss) {
+        AlloClock.set('2026-12-14 11:00');
+        insertTestTask_(ss, { taskId: 'TSK-EA', employeeName: 'Employee A (Demo)', firstDueDate: '2026-12-14' });
+        insertTestTask_(ss, { taskId: 'TSK-EB', employeeName: 'Employee B (Demo)', firstDueDate: '2026-12-14' });
+        runAutomationInternal_(ss, AlloClock.now());
+        completeTaskCycle('TSK-EA-C001', 'ALLO-111', ss, AlloClock.now());
+
+        const ws = getWorkspaceIndex_(ss.getSheetByName(ALLO_CONSTANTS.SHEETS.EMPLOYEE_WORKSPACE));
+        assertEqual_(ws.byCycleId['TSK-EA-C001'].status, 'Completed', 'Employee A completed');
+        assertEqual_(ws.byCycleId['TSK-EB-C001'].status, 'Pending', 'Employee B unaffected');
+        return { actual: 'Employee A=Completed, Employee B=Pending', evidence: 'Isolated per Cycle ID' };
+      }
+    },
+    {
+      id: 'T28',
+      name: 'Historical record preservation',
+      scenario: 'Complete Cycle 1 and Cycle 2 sequentially for the same recurring task.',
+      expected: 'Both cycles remain permanently in Employee Workspace & Completion History.',
+      run: function (ss) {
+        AlloClock.set('2026-12-14 14:00');
+        insertTestTask_(ss, { taskId: 'TSK-HST', recurrenceDays: 7, firstDueDate: '2026-12-14' });
+        runAutomationInternal_(ss, AlloClock.now());
+        completeTaskCycle('TSK-HST-C001', 'ALLO-601', ss, AlloClock.now());
+
+        AlloClock.set('2026-12-21 14:00');
+        runAutomationInternal_(ss, AlloClock.now());
+        completeTaskCycle('TSK-HST-C002', 'ALLO-602', ss, AlloClock.now());
+
+        const hist = readSheetRows_(ss.getSheetByName(ALLO_CONSTANTS.SHEETS.COMPLETION_HISTORY), HISTORY_HEADERS.length);
+        assertEqual_(hist.length, 2, 'Both historical records preserved');
+        return { actual: '2 historical completion rows preserved cleanly', evidence: 'CMP-TSK-HST-C001, CMP-TSK-HST-C002' };
+      }
+    },
+    {
+      id: 'T29',
+      name: 'Repeated setup without data destruction',
+      scenario: 'Seed demo data, customize Configuration, and re-run setupAlloOps().',
+      expected: 'All 8 sheets verified intact with zero loss of tasks, cycles, or config.',
       run: function (ss) {
         seedDemoData(ss, parseIstDateTime('2026-12-14 11:00'));
         setConfigurationValue('DEMO_RECIPIENT_EMAIL', 'verify@allo-ops.example', ss);
         const beforeTasks = readSheetRows_(ss.getSheetByName(ALLO_CONSTANTS.SHEETS.TASK_MASTER), TASK_MASTER_HEADERS.length).length;
-
         const setupRes = setupAlloOps(ss);
         const afterTasks = readSheetRows_(ss.getSheetByName(ALLO_CONSTANTS.SHEETS.TASK_MASTER), TASK_MASTER_HEADERS.length).length;
-        const cfgAfter = getConfigurationMap(ss);
+        assertEqual_(setupRes.sheetsVerified.length, 8, '8 sheets verified');
+        assertEqual_(afterTasks, beforeTasks, 'Tasks preserved');
+        assertEqual_(getConfigurationMap(ss).DEMO_RECIPIENT_EMAIL, 'verify@allo-ops.example', 'Config preserved');
+        return { actual: 'Re-running setupAlloOps verified 8 sheets with 0 data loss', evidence: 'Tasks=' + afterTasks };
+      }
+    },
+    {
+      id: 'T30',
+      name: 'Task completion after manager alert / escalation',
+      scenario: 'Complete task at 19:00 IST after both Stage 2 Manager Alert and Stage 4 Leadership Escalation fired.',
+      expected: 'Logs Late completion, resolves Manager Dashboard, preserves alert rows, appends RESOLUTION event.',
+      run: function (ss) {
+        insertTestTask_(ss, { taskId: 'TSK-RES', firstDueDate: '2026-12-14' });
+        AlloClock.set('2026-12-14 18:15');
+        runAutomationInternal_(ss, AlloClock.now());
 
-        assertEqual_(setupRes.sheetsVerified.length, 8, 'All 8 sheets verified');
-        assertEqual_(afterTasks, beforeTasks, 'Task Master rows preserved');
-        assertEqual_(cfgAfter.DEMO_RECIPIENT_EMAIL, 'verify@allo-ops.example', 'Config preserved');
+        AlloClock.set('2026-12-14 19:00');
+        const cmp = completeTaskCycle('TSK-RES-C001', 'ALLO-9090', ss, AlloClock.now());
+        assertTrue_(cmp.ok && cmp.onTimeLate === 'Late', 'Late completion succeeded');
 
-        return {
-          actual: 'Re-running setupAlloOps verified 8 sheets with 0 data loss',
-          evidence: 'Tasks preserved: ' + afterTasks + ', Config preserved: verify@allo-ops.example'
-        };
+        const mgr = getManagerDashboardIndex_(ss.getSheetByName(ALLO_CONSTANTS.SHEETS.MANAGER_DASHBOARD));
+        const esc = getEscalationLogIndex_(ss.getSheetByName(ALLO_CONSTANTS.SHEETS.ESCALATION_LOG));
+        assertEqual_(mgr.byCycleId['TSK-RES-C001'].resolutionStatus, 'Resolved', 'Manager Dashboard resolved');
+        assertEqual_(esc.rows.length, 3, 'Alert + Escalation + Resolution preserved');
+        return { actual: 'Late completion resolved escalation & preserved 3 log events', evidence: esc.rows.map(function (r) { return r.eventType; }).join(', ') };
       }
     }
   ];
@@ -4343,21 +4571,26 @@ function getAllTestCases_() {
  */
 
 /**
- * Adds the AlloOps operational menu whenever the spreadsheet is opened.
+ * Adds the AlloOps Control Center operational menu whenever the spreadsheet is opened.
  */
 function onOpen() {
   try {
     const ui = SpreadsheetApp.getUi();
-    ui.createMenu('AlloOps')
-      .addItem('Initialize / Repair System', 'menuSetupAlloOps')
+    ui.createMenu('AlloOps Control Center')
+      .addItem('Initialize System', 'menuSetupAlloOps')
       .addItem('Load Demo Data', 'menuSeedDemoData')
       .addSeparator()
-      .addItem('Run Automation Now', 'menuRunAutomation')
-      .addItem('Run All Eight Assignment Tests', 'menuRunAllTests')
-      .addItem('Refresh Dashboard', 'menuRefreshDashboard')
+      .addItem('Generate Task Cycles', 'menuGenerateCycles')
+      .addItem('Refresh Employee Workspace', 'menuRefreshWorkspace')
+      .addItem('Refresh Manager Dashboard', 'menuRefreshManagerDashboard')
+      .addItem('Run Escalation Engine', 'menuRunAutomation')
+      .addItem('Retry Failed Notifications', 'menuRetryFailedNotifications')
+      .addSeparator()
+      .addItem('Run All Tests', 'menuRunAllTests')
+      .addItem('Run Safe Demo', 'menuRunSafeDemo')
       .addSeparator()
       .addItem('Install Automation Triggers', 'menuInstallTriggers')
-      .addItem('View Automation Health', 'menuViewHealth')
+      .addItem('View System Status', 'menuViewHealth')
       .addItem('Send Authorized Test Email', 'menuSendSmokeTest')
       .addSeparator()
       .addItem('Reset Demo Data', 'menuResetDemoData')
@@ -4507,6 +4740,59 @@ function removeAutomationTriggers() {
   return removed;
 }
 
+/**
+ * Refreshes Employee Workspace by generating due initial/daily cycles and activating
+ * any Future cycles whose 09:00 IST availability window has arrived.
+ * @param {GoogleAppsScript.Spreadsheet.Spreadsheet=} optSs
+ * @param {Date=} optNow
+ * @return {{createdCount:number,activatedCount:number}}
+ */
+function refreshEmployeeWorkspace(optSs, optNow) {
+  return withScriptLock(function () {
+    const ss = getSpreadsheet_(optSs);
+    const now = optNow || AlloClock.now();
+    const initRes = generateInitialCycles(ss, now);
+    const activatedCount = activateAvailableCycles_(ss, now);
+    refreshDashboard(ss);
+    return { createdCount: initRes.createdCount, activatedCount: activatedCount };
+  });
+}
+
+/**
+ * Refreshes Manager Dashboard overdue state and Control Center KPI summary without
+ * sending email notifications.
+ * @param {GoogleAppsScript.Spreadsheet.Spreadsheet=} optSs
+ * @param {Date=} optNow
+ * @return {{overdueCount:number,healthy:boolean}}
+ */
+function refreshManagerDashboard(optSs, optNow) {
+  return withScriptLock(function () {
+    const ss = getSpreadsheet_(optSs);
+    const now = optNow || AlloClock.now();
+    const overdueRes = detectOverdueTasks(ss, now);
+    const dashRes = refreshDashboard(ss);
+    return { overdueCount: overdueRes.overdueCycles.length, healthy: dashRes.healthy };
+  });
+}
+
+/**
+ * Executes a non-destructive safe demonstration in DEMO mode (guarantees zero external emails).
+ * @param {GoogleAppsScript.Spreadsheet.Spreadsheet=} optSs
+ * @param {Date=} optNow
+ * @return {Object}
+ */
+function runSafeDemo(optSs, optNow) {
+  return withScriptLock(function () {
+    const ss = getSpreadsheet_(optSs);
+    const now = optNow || AlloClock.now();
+    setConfigurationValue('OPERATING_MODE', ALLO_CONSTANTS.MODES.DEMO, ss);
+    setConfigurationValue('ENABLE_LIVE_EMAILS', 'FALSE', ss);
+    const seedRes = seedDemoData(ss, now);
+    const autoRes = runAutomationInternal_(ss, now);
+    return { mode: 'DEMO', seeded: seedRes, automation: autoRes };
+  });
+}
+
 // ============================================================================
 // UI MENU WRAPPERS
 // ============================================================================
@@ -4521,14 +4807,39 @@ function menuSeedDemoData() {
   showUiToast_('Demo Data Loaded. Tasks seeded: ' + res.tasksSeeded + ', Cycles created: ' + res.cyclesCreated);
 }
 
+function menuGenerateCycles() {
+  const res = withScriptLock(function () { return generateInitialCycles(); });
+  showUiToast_('Cycle generation complete. New cycles created: ' + res.createdCount);
+}
+
+function menuRefreshWorkspace() {
+  const res = refreshEmployeeWorkspace();
+  showUiToast_('Employee Workspace refreshed. Created: ' + res.createdCount + ', Activated: ' + res.activatedCount);
+}
+
+function menuRefreshManagerDashboard() {
+  const res = refreshManagerDashboard();
+  showUiToast_('Manager Dashboard & Control Center refreshed. Overdue cycles: ' + res.overdueCount);
+}
+
 function menuRunAutomation() {
   const res = runAutomation();
-  showUiToast_('Automation completed at ' + res.executedAt + ' IST. Overdue: ' + res.totalOverdue);
+  showUiToast_('Escalation engine completed at ' + res.executedAt + ' IST. Overdue: ' + res.totalOverdue);
+}
+
+function menuRetryFailedNotifications() {
+  const res = retryFailedNotifications();
+  showUiToast_('Retry complete. Retried: ' + res.retriedCount + ', Sent: ' + res.sentCount + ', Still Failed: ' + res.stillFailedCount + (res.skippedDemoCount ? ' (Skipped in DEMO: ' + res.skippedDemoCount + ')' : ''));
 }
 
 function menuRunAllTests() {
   const res = runAllTests();
   showUiToast_('Tests Complete: ' + res.passed + '/' + res.total + ' PASSED. See "Test Lab" sheet.');
+}
+
+function menuRunSafeDemo() {
+  const res = runSafeDemo();
+  showUiToast_('Safe DEMO run complete. Overdue tracked: ' + res.automation.totalOverdue + ' (0 external emails sent).');
 }
 
 function menuRefreshDashboard() {

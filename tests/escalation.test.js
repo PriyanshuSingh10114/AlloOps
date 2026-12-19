@@ -69,7 +69,7 @@ test('Escalation: LIVE mode MailApp dispatch and trigger deduplication', () => {
   assert.match(sentEmails[0].htmlBody, /AlloOps — Same-Day Overdue Task Alert/);
 });
 
-test('Full 18-Test GAS Assignment Suite (runAllTests) passes 18/18 cleanly', () => {
+test('Full 30-Test GAS Assignment Suite (runAllTests) passes 30/30 cleanly', () => {
   const { ctx, ss } = loadAlloOpsContext();
   ctx.setupAlloOps(ss);
   ctx.seedDemoData(ss, ctx.parseIstDateTime('2026-12-15 10:30'));
@@ -78,10 +78,10 @@ test('Full 18-Test GAS Assignment Suite (runAllTests) passes 18/18 cleanly', () 
   const report = ctx.runAllTests(ss);
   const afterTasks = ctx.readSheetRows_(ss.getSheetByName('Task Master'), 16).length;
 
-  assert.equal(report.total, 18);
+  assert.equal(report.total, 30);
   assert.equal(report.failed, 0, JSON.stringify(report.results.filter(r => r.status === 'FAIL')));
-  assert.equal(report.passed, 18);
+  assert.equal(report.passed, 30);
   // Confirm Test Lab isolation preserved operational Task Master
   assert.equal(beforeTasks, afterTasks);
-  assert.equal(ctx.readSheetRows_(ss.getSheetByName('Test Lab'), 9).length, 18);
+  assert.equal(ctx.readSheetRows_(ss.getSheetByName('Test Lab'), 9).length, 30);
 });

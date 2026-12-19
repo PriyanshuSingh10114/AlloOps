@@ -6,21 +6,26 @@
  */
 
 /**
- * Adds the AlloOps operational menu whenever the spreadsheet is opened.
+ * Adds the AlloOps Control Center operational menu whenever the spreadsheet is opened.
  */
 function onOpen() {
   try {
     const ui = SpreadsheetApp.getUi();
-    ui.createMenu('AlloOps')
-      .addItem('Initialize / Repair System', 'menuSetupAlloOps')
+    ui.createMenu('AlloOps Control Center')
+      .addItem('Initialize System', 'menuSetupAlloOps')
       .addItem('Load Demo Data', 'menuSeedDemoData')
       .addSeparator()
-      .addItem('Run Automation Now', 'menuRunAutomation')
-      .addItem('Run All Eight Assignment Tests', 'menuRunAllTests')
-      .addItem('Refresh Dashboard', 'menuRefreshDashboard')
+      .addItem('Generate Task Cycles', 'menuGenerateCycles')
+      .addItem('Refresh Employee Workspace', 'menuRefreshWorkspace')
+      .addItem('Refresh Manager Dashboard', 'menuRefreshManagerDashboard')
+      .addItem('Run Escalation Engine', 'menuRunAutomation')
+      .addItem('Retry Failed Notifications', 'menuRetryFailedNotifications')
+      .addSeparator()
+      .addItem('Run All Tests', 'menuRunAllTests')
+      .addItem('Run Safe Demo', 'menuRunSafeDemo')
       .addSeparator()
       .addItem('Install Automation Triggers', 'menuInstallTriggers')
-      .addItem('View Automation Health', 'menuViewHealth')
+      .addItem('View System Status', 'menuViewHealth')
       .addItem('Send Authorized Test Email', 'menuSendSmokeTest')
       .addSeparator()
       .addItem('Reset Demo Data', 'menuResetDemoData')
@@ -170,6 +175,59 @@ function removeAutomationTriggers() {
   return removed;
 }
 
+/**
+ * Refreshes Employee Workspace by generating due initial/daily cycles and activating
+ * any Future cycles whose 09:00 IST availability window has arrived.
+ * @param {GoogleAppsScript.Spreadsheet.Spreadsheet=} optSs
+ * @param {Date=} optNow
+ * @return {{createdCount:number,activatedCount:number}}
+ */
+function refreshEmployeeWorkspace(optSs, optNow) {
+  return withScriptLock(function () {
+    const ss = getSpreadsheet_(optSs);
+    const now = optNow || AlloClock.now();
+    const initRes = generateInitialCycles(ss, now);
+    const activatedCount = activateAvailableCycles_(ss, now);
+    refreshDashboard(ss);
+    return { createdCount: initRes.createdCount, activatedCount: activatedCount };
+  });
+}
+
+/**
+ * Refreshes Manager Dashboard overdue state and Control Center KPI summary without
+ * sending email notifications.
+ * @param {GoogleAppsScript.Spreadsheet.Spreadsheet=} optSs
+ * @param {Date=} optNow
+ * @return {{overdueCount:number,healthy:boolean}}
+ */
+function refreshManagerDashboard(optSs, optNow) {
+  return withScriptLock(function () {
+    const ss = getSpreadsheet_(optSs);
+    const now = optNow || AlloClock.now();
+    const overdueRes = detectOverdueTasks(ss, now);
+    const dashRes = refreshDashboard(ss);
+    return { overdueCount: overdueRes.overdueCycles.length, healthy: dashRes.healthy };
+  });
+}
+
+/**
+ * Executes a non-destructive safe demonstration in DEMO mode (guarantees zero external emails).
+ * @param {GoogleAppsScript.Spreadsheet.Spreadsheet=} optSs
+ * @param {Date=} optNow
+ * @return {Object}
+ */
+function runSafeDemo(optSs, optNow) {
+  return withScriptLock(function () {
+    const ss = getSpreadsheet_(optSs);
+    const now = optNow || AlloClock.now();
+    setConfigurationValue('OPERATING_MODE', ALLO_CONSTANTS.MODES.DEMO, ss);
+    setConfigurationValue('ENABLE_LIVE_EMAILS', 'FALSE', ss);
+    const seedRes = seedDemoData(ss, now);
+    const autoRes = runAutomationInternal_(ss, now);
+    return { mode: 'DEMO', seeded: seedRes, automation: autoRes };
+  });
+}
+
 // ============================================================================
 // UI MENU WRAPPERS
 // ============================================================================
@@ -184,14 +242,39 @@ function menuSeedDemoData() {
   showUiToast_('Demo Data Loaded. Tasks seeded: ' + res.tasksSeeded + ', Cycles created: ' + res.cyclesCreated);
 }
 
+function menuGenerateCycles() {
+  const res = withScriptLock(function () { return generateInitialCycles(); });
+  showUiToast_('Cycle generation complete. New cycles created: ' + res.createdCount);
+}
+
+function menuRefreshWorkspace() {
+  const res = refreshEmployeeWorkspace();
+  showUiToast_('Employee Workspace refreshed. Created: ' + res.createdCount + ', Activated: ' + res.activatedCount);
+}
+
+function menuRefreshManagerDashboard() {
+  const res = refreshManagerDashboard();
+  showUiToast_('Manager Dashboard & Control Center refreshed. Overdue cycles: ' + res.overdueCount);
+}
+
 function menuRunAutomation() {
   const res = runAutomation();
-  showUiToast_('Automation completed at ' + res.executedAt + ' IST. Overdue: ' + res.totalOverdue);
+  showUiToast_('Escalation engine completed at ' + res.executedAt + ' IST. Overdue: ' + res.totalOverdue);
+}
+
+function menuRetryFailedNotifications() {
+  const res = retryFailedNotifications();
+  showUiToast_('Retry complete. Retried: ' + res.retriedCount + ', Sent: ' + res.sentCount + ', Still Failed: ' + res.stillFailedCount + (res.skippedDemoCount ? ' (Skipped in DEMO: ' + res.skippedDemoCount + ')' : ''));
 }
 
 function menuRunAllTests() {
   const res = runAllTests();
   showUiToast_('Tests Complete: ' + res.passed + '/' + res.total + ' PASSED. See "Test Lab" sheet.');
+}
+
+function menuRunSafeDemo() {
+  const res = runSafeDemo();
+  showUiToast_('Safe DEMO run complete. Overdue tracked: ' + res.automation.totalOverdue + ' (0 external emails sent).');
 }
 
 function menuRefreshDashboard() {

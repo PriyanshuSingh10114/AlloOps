@@ -193,3 +193,34 @@ test('Phase 4 Edge Case #28: Manager acknowledgement after leadership escalation
   assert.equal(mgr.byCycleId['TSK-LATEACK-C001'].ackStatus, 'Acknowledged');
   assert.equal(mgr.byCycleId['TSK-LATEACK-C001'].resolutionStatus, 'In Progress');
 });
+
+test('Phase 8 & 11: Control Center menu helpers (refreshEmployeeWorkspace, refreshManagerDashboard, runSafeDemo, retryFailedNotifications)', () => {
+  const { ctx, ss, sentEmails, mockMailApp } = loadAlloOpsContext();
+  ctx.setupAlloOps(ss);
+
+  // runSafeDemo forces DEMO mode & seeds cleanly without sending real emails
+  ctx.setConfigurationValue('OPERATING_MODE', 'LIVE', ss);
+  const demoRes = ctx.runSafeDemo(ss, ctx.parseIstDateTime('2026-12-14 11:00'));
+  assert.equal(demoRes.mode, 'DEMO');
+  assert.equal(ctx.getConfigurationMap(ss).OPERATING_MODE, 'DEMO');
+  assert.equal(sentEmails.length, 0);
+
+  // refreshEmployeeWorkspace & refreshManagerDashboard work without errors
+  const wsRefresh = ctx.refreshEmployeeWorkspace(ss, ctx.parseIstDateTime('2026-12-14 11:05'));
+  assert.equal(typeof wsRefresh.createdCount, 'number');
+  const mgrRefresh = ctx.refreshManagerDashboard(ss, ctx.parseIstDateTime('2026-12-14 17:15'));
+  assert.ok(mgrRefresh.overdueCount >= 1);
+
+  // retryFailedNotifications retries FAILED rows in LIVE mode without creating duplicates
+  ctx.setConfigurationValue('OPERATING_MODE', 'LIVE', ss);
+  ctx.setConfigurationValue('ENABLE_LIVE_EMAILS', 'TRUE', ss);
+  mockMailApp.shouldThrow = true;
+  ctx.insertTestTask_(ss, { taskId: 'TSK-RTY2', firstDueDate: '2026-12-14' });
+  ctx.runAutomation(ss, ctx.parseIstDateTime('2026-12-14 17:20'));
+  assert.equal(sentEmails.length, 0);
+
+  mockMailApp.shouldThrow = false;
+  const retryRes = ctx.retryFailedNotifications(ss, ctx.parseIstDateTime('2026-12-14 17:25'));
+  assert.equal(retryRes.sentCount, 4);
+  assert.equal(sentEmails.length, 4);
+});
